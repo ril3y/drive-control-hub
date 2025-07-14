@@ -1,0 +1,3 @@
+/home/ril3y/wiring_harness/CMakeFiles/wiring_harness.elf.dir
+/home/ril3y/wiring_harness/CMakeFiles/edit_cache.dir
+/home/ril3y/wiring_harness/CMakeFiles/rebuild_cache.dir

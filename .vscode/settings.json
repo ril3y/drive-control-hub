@@ -1,22 +1,17 @@
 {
-    "cmake.cmakePath": "cube-cmake",
-    "cmake.configureArgs": [
-        "-DCMAKE_COMMAND=cube-cmake"
-    ],
+    "cmake.cmakePath": "/opt/st/stm32cubeclt_1.18.0/CMake/bin/cmake",
+    "cmake.configureArgs": [],
     "cmake.preferredGenerators": [
         "Ninja"
     ],
     "stm32cube-ide-clangd.path": "cube",
     "STM32VSCodeExtension.cubeCLT.path": "/opt/st/stm32cubeclt_1.18.0",
-    "cmake.configureOnOpen": true,
+    "cmake.configureOnOpen": false,
     "cmake.buildDirectory": "${workspaceFolder}/build",
     "cmake.generator": "Ninja",
-    "cmake.defaultVariants": {
-        "buildType": {
-            "default": "debug",
-            "description": "The build type to use"
-        }
-    },
+    "cmake.useCMakePresets": "always",
+    "cmake.defaultConfigurePreset": "debug",
+    "cmake.defaultBuildPreset": "debug",
     "files.associations": {
         "*.h": "c",
         "*.c": "c",

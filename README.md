@@ -41,6 +41,12 @@ Check that the toolchain is properly installed:
 
 ### 1. Configure the Project
 
+**Option A: Using the configure script (recommended for VS Code)**
+```bash
+./configure.sh
+```
+
+**Option B: Manual configuration**
 ```bash
 cmake --preset debug
 ```
@@ -259,6 +265,22 @@ Key pins (see `wiring_harness.ioc` for complete mapping):
 1. **No output**: Check UART connections and baud rate (115200)
 2. **CAN issues**: Verify CAN transceiver and termination resistors
 3. **Reset loops**: Check power supply and decoupling capacitors
+
+### VS Code Issues
+
+1. **"No configure preset is active"**: 
+   - Run `./configure.sh` first
+   - Or manually: `cmake --preset debug`
+   - Reload VS Code window (Ctrl+Shift+P → "Developer: Reload Window")
+
+2. **CMake extension not working**:
+   - Install "CMake Tools" extension
+   - Check that `STM32VSCodeExtension.cubeCLT.path` is set correctly in settings.json
+
+3. **Debugging not working**:
+   - Install "Cortex-Debug" extension
+   - Ensure ST-Link is connected and detected: `lsusb | grep STM`
+   - Check that executable path exists: `ls -la build/debug/wiring_harness.elf`
 
 ## License
 
