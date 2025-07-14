@@ -11,6 +11,32 @@
     "tasks": [
         {
             "type": "shell",
+            "label": "Build Debug",
+            "command": "cmake",
+            "args": [
+                "--build",
+                "--preset",
+                "debug"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "presentation": {
+                "echo": true,
+                "reveal": "always",
+                "focus": false,
+                "panel": "shared"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ]
+        },
+        {
+            "type": "shell",
             "label": "CubeProg: Flash project (SWD)",
             "command": "STM32_Programmer_CLI",
             "args": [
@@ -31,8 +57,8 @@
             "label": "Build + Flash",
             "dependsOrder": "sequence",
             "dependsOn": [
-                "CMake: clean rebuild",
-                "CubeProg: Flash project (SWD)",
+                "Build Debug",
+                "CubeProg: Flash project (SWD)"
             ]
         },
                 {

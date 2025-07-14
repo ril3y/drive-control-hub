@@ -169,7 +169,16 @@ openocd -f interface/stlink.cfg -f target/stm32f1x.cfg
 }
 ```
 
-3. **Press F5** to start debugging
+3. **Press F5** to start debugging (automatically builds if needed)
+
+#### VS Code Keyboard Shortcuts
+
+- **F5**: Start debugging (builds automatically if needed)
+- **Ctrl+Shift+B**: Build project (default build task)
+- **Ctrl+Shift+P**: Command palette
+  - "Tasks: Run Task" → "Build Debug"
+  - "Tasks: Run Task" → "Build + Flash"
+  - "Developer: Reload Window" (if CMake issues)
 
 #### Serial Debugging
 
