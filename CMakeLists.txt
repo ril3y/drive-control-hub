@@ -6,46 +6,44 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
 # Create executable
-add_executable(${PROJECT_NAME}.elf)
+add_executable(${PROJECT_NAME})
 
 # Add STM32CubeMX generated configuration
 add_subdirectory(cmake/stm32cubemx)
 
-# Add additional C++ source files (excluding main.cpp which is handled by CubeMX)
-file(GLOB_RECURSE CXX_SOURCES
-    "Core/Src/can_publisher.cpp"
-    "Core/Src/kelly_protocol.cpp"
-    "Core/Src/telemetry_manager.cpp"
-    "Core/Src/uart_dma_handler.cpp"
-)
+# No additional C++ sources needed - using main.c
+# file(GLOB_RECURSE CXX_SOURCES
+#     "Core/Src/main_simple.cpp"
+# )
 
-# Add C++ sources to the executable
-target_sources(${PROJECT_NAME}.elf PRIVATE ${CXX_SOURCES})
+# Add C++ sources to the executable (if any)
+# target_sources(${PROJECT_NAME} PRIVATE ${CXX_SOURCES})
 
 # Link stm32cubemx interface library
-target_link_libraries(${PROJECT_NAME}.elf stm32cubemx)
+target_link_libraries(${PROJECT_NAME} stm32cubemx)
 
 # Linker script (use the CubeMX generated one)
 set(LINKER_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/STM32F103XX_FLASH.ld)
 
 # Set linker script
-set_target_properties(${PROJECT_NAME}.elf PROPERTIES LINK_FLAGS "-T${LINKER_SCRIPT}")
+set_target_properties(${PROJECT_NAME} PROPERTIES LINK_FLAGS "-T${LINKER_SCRIPT}")
 
 # Create hex file
-add_custom_command(TARGET ${PROJECT_NAME}.elf POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${PROJECT_NAME}.elf> ${PROJECT_NAME}.hex
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${PROJECT_NAME}> ${PROJECT_NAME}.hex
     COMMENT "Building ${PROJECT_NAME}.hex"
 )
 
 # Create bin file
-add_custom_command(TARGET ${PROJECT_NAME}.elf POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${PROJECT_NAME}.elf> ${PROJECT_NAME}.bin
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${PROJECT_NAME}> ${PROJECT_NAME}.bin
     COMMENT "Building ${PROJECT_NAME}.bin"
 )
 
 # Print size
-add_custom_command(TARGET ${PROJECT_NAME}.elf POST_BUILD
-    COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${PROJECT_NAME}.elf>
-    COMMENT "Size of ${PROJECT_NAME}.elf"
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${PROJECT_NAME}>
+    COMMENT "Size of ${PROJECT_NAME}"
 )
+
 

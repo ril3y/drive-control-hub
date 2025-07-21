@@ -1,0 +1,3 @@
+# Disable clangd for this workspace - use Microsoft C/C++ extension instead
+Diagnostics:
+  Suppress: '*'

@@ -1,10 +1,12 @@
 {
-    "cmake.cmakePath": "/opt/st/stm32cubeclt_1.18.0/CMake/bin/cmake",
-    "cmake.configureArgs": [],
+    "cmake.cmakePath": "cube-cmake",
+    "cmake.configureArgs": [
+        "-DCMAKE_COMMAND=cube-cmake"
+    ],
     "cmake.preferredGenerators": [
         "Ninja"
     ],
-    "stm32cube-ide-clangd.path": "cube",
+    // "stm32cube-ide-clangd.path": "cube", // Disabled to use Microsoft C/C++ extension
     "STM32VSCodeExtension.cubeCLT.path": "/opt/st/stm32cubeclt_1.18.0",
     "cmake.configureOnOpen": false,
     "cmake.buildDirectory": "${workspaceFolder}/build",
@@ -20,11 +22,19 @@
         "*.s": "asm",
         "*.S": "asm"
     },
-    "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+    // "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools", // Disabled to use explicit paths
     "C_Cpp.default.compilerPath": "/opt/st/stm32cubeclt_1.18.0/GNU-tools-for-STM32/bin/arm-none-eabi-gcc",
     "C_Cpp.default.intelliSenseMode": "gcc-arm",
+    "C_Cpp.intelliSenseEngine": "default",
+    "C_Cpp.errorSquiggles": "enabled",
+    "clangd.path": "",
+    "clangd.enabled": false,
     "cortex-debug.openocdPath": "/usr/bin/openocd",
     "cortex-debug.armToolchainPath": "/opt/st/stm32cubeclt_1.18.0/GNU-tools-for-STM32/bin",
     "cortex-debug.gdbPath": "/opt/st/stm32cubeclt_1.18.0/GNU-tools-for-STM32/bin/arm-none-eabi-gdb",
-    "cortex-debug.showRTOS": true
+    "cortex-debug.showRTOS": true,
+    // "stm32cube-ide-clangd.arguments": [
+    //     "starm-clangd",
+    //     "--query-driver=${env:CUBE_BUNDLE_PATH}/gnu-tools-for-stm32/13.3.1+st.9/bin/arm-none-eabi-gcc"
+    // ] // Disabled to use Microsoft C/C++ extension
 }

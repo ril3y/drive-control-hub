@@ -2,15 +2,29 @@
     "version": 4,
     "configurations": [
         {
-            /** 
-             * ms-vscode.cmake-tools plugin should be installed.
-             * 
-             * It provides data for C/C++ plugin,
-             * such as include paths, browse paths, defines, etc.
-             */
             "name": "STM32",
-            "configurationProvider": "ms-vscode.cmake-tools",
-            "intelliSenseMode": "${default}"
+            "compilerPath": "/opt/st/stm32cubeclt_1.18.0/GNU-tools-for-STM32/bin/arm-none-eabi-gcc",
+            "compilerArgs": [
+                "-mcpu=cortex-m3",
+                "-mthumb",
+                "-mfloat-abi=soft"
+            ],
+            "includePath": [
+                "/home/ril3y/wiring_harness/Core/Inc/**",
+                "/home/ril3y/wiring_harness/Drivers/STM32F1xx_HAL_Driver/Inc/**",
+                "/home/ril3y/wiring_harness/Drivers/CMSIS/Device/ST/STM32F1xx/Include/**",
+                "/home/ril3y/wiring_harness/Drivers/CMSIS/Include/**"
+            ],
+            "defines": [
+                "USE_HAL_DRIVER",
+                "STM32F103xB",
+                "DEBUG",
+                "__weak=__attribute__((weak))",
+                "__packed=__attribute__((__packed__))"
+            ],
+            "cStandard": "c11",
+            "cppStandard": "c++17",
+            "intelliSenseMode": "gcc-arm"
         }
     ]
 }

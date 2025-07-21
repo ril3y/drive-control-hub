@@ -8,7 +8,7 @@ This is an STM32F103C8T6 microcontroller project for a vehicle wiring harness co
 - **MCU**: STM32F103C8T6 (ARM Cortex-M3)
 - **Language**: C++ (with STM32 HAL wrapped in extern "C")
 - **Framework**: STM32 HAL (Hardware Abstraction Layer)
-- **IDE**: IAR Embedded Workbench V8.32
+- **IDE**: Visual Studio Code with CMake
 - **Configuration Tool**: STM32CubeMX
 
 ## Key Features
@@ -20,17 +20,19 @@ This is an STM32F103C8T6 microcontroller project for a vehicle wiring harness co
 
 ## Build Commands
 
-### IAR Embedded Workbench
+### CMake with GCC ARM
 ```bash
-# Command line build (Windows)
-iarbuild.exe EWARM/wiring_harness.ewp -build wiring_harness
+# Configure and build
+cmake -B build -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake
+cmake --build build
 
-# Or open in IAR IDE
-# File -> Open -> Workspace -> EWARM/Project.eww
+# Or use VS Code tasks (Ctrl+Shift+P -> "Tasks: Run Task")
+# - CMake: Configure
+# - CMake: Build
 ```
 
 ### Note on Toolchain
-This project is configured for IAR. While STM32CubeMX can generate for other toolchains (GCC, Keil), no Makefile or other build scripts are currently present.
+This project uses CMake with GCC ARM toolchain. STM32CubeMX generates the base HAL code, and CMake handles the build process.
 
 ## Project Structure
 
@@ -38,7 +40,8 @@ This project is configured for IAR. While STM32CubeMX can generate for other too
   - `Src/`: Source files (main.c, interrupt handlers, HAL MSP)
   - `Inc/`: Headers (main.h, HAL config, interrupts)
 - `/Drivers/`: STM32 HAL and CMSIS libraries
-- `/EWARM/`: IAR project files and linker scripts
+- `/.vscode/`: VS Code configuration files
+- `/cmake/`: CMake configuration and toolchain files
 - `wiring_harness.ioc`: STM32CubeMX configuration
 
 ## Key Files to Understand
@@ -53,7 +56,7 @@ This project is configured for IAR. While STM32CubeMX can generate for other too
 1. **Hardware Changes**: Edit `.ioc` file in STM32CubeMX, regenerate code
 2. **Application Code**: Add C++ code between `/* USER CODE BEGIN */` and `/* USER CODE END */` markers
 3. **C++ Libraries**: Include C++ libraries in USER CODE sections - HAL headers are already wrapped in extern "C"
-4. **Build**: Use IAR EWARM to compile and link (automatically detects .cpp files)
+4. **Build**: Use CMake to compile and link (`cmake --build build`)
 5. **Flash**: Use ST-Link or J-Link debugger
 
 ## Important Notes
