@@ -11,13 +11,22 @@ add_executable(${PROJECT_NAME})
 # Add STM32CubeMX generated configuration
 add_subdirectory(cmake/stm32cubemx)
 
-# No additional C++ sources needed - using main.c
-# file(GLOB_RECURSE CXX_SOURCES
-#     "Core/Src/main_simple.cpp"
-# )
+# Add additional C++ source files for all modules
+file(GLOB_RECURSE CXX_SOURCES
+    "Core/Src/can_publisher.cpp"
+    "Core/Src/kelly_protocol.cpp"
+    "Core/Src/telemetry_manager.cpp"
+    "Core/Src/uart_dma_handler.cpp"
+    "Core/Src/switch_monitor.cpp"
+    "Core/Src/can_manager.cpp"
+    "Core/Src/temperature_monitor.cpp"
+    "Core/Src/crc8.cpp"
+    "Core/Src/broadcast_handler.cpp"
+    "Core/Src/version.cpp"
+)
 
-# Add C++ sources to the executable (if any)
-# target_sources(${PROJECT_NAME} PRIVATE ${CXX_SOURCES})
+# Add C++ sources to the executable
+target_sources(${PROJECT_NAME} PRIVATE ${CXX_SOURCES})
 
 # Link stm32cubemx interface library
 target_link_libraries(${PROJECT_NAME} stm32cubemx)

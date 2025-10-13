@@ -61,10 +61,10 @@ void Error_Handler(void);
 #define CAN_LED_1_Y_GPIO_Port GPIOA
 #define CAN_LED_1_G_Pin GPIO_PIN_1
 #define CAN_LED_1_G_GPIO_Port GPIOA
-#define M2_UART_RX_Pin GPIO_PIN_2
-#define M2_UART_RX_GPIO_Port GPIOA
-#define M2_UART_TX_Pin GPIO_PIN_3
+#define M2_UART_TX_Pin GPIO_PIN_2
 #define M2_UART_TX_GPIO_Port GPIOA
+#define M2_UART_RX_Pin GPIO_PIN_3
+#define M2_UART_RX_GPIO_Port GPIOA
 #define CAN_LED_2_Y_Pin GPIO_PIN_4
 #define CAN_LED_2_Y_GPIO_Port GPIOA
 #define CAN_LED_2_G_Pin GPIO_PIN_5
@@ -73,16 +73,20 @@ void Error_Handler(void);
 #define BRAKE_12V_UC_GPIO_Port GPIOB
 #define ECO_SW_UC_Pin GPIO_PIN_1
 #define ECO_SW_UC_GPIO_Port GPIOB
+#define DEBUG_TX_Pin GPIO_PIN_10
+#define DEBUG_TX_GPIO_Port GPIOB
+#define DEBUG_RX_Pin GPIO_PIN_11
+#define DEBUG_RX_GPIO_Port GPIOB
 #define REV_SW_UC_Pin GPIO_PIN_13
 #define REV_SW_UC_GPIO_Port GPIOB
 #define FOOT_SW_UC_Pin GPIO_PIN_14
 #define FOOT_SW_UC_GPIO_Port GPIOB
 #define FWD_SW_IN_Pin GPIO_PIN_15
 #define FWD_SW_IN_GPIO_Port GPIOB
-#define M1_UART_RX_Pin GPIO_PIN_9
-#define M1_UART_RX_GPIO_Port GPIOA
-#define M1_UART_TX_Pin GPIO_PIN_10
+#define M1_UART_TX_Pin GPIO_PIN_9
 #define M1_UART_TX_GPIO_Port GPIOA
+#define M1_UART_RX_Pin GPIO_PIN_10
+#define M1_UART_RX_GPIO_Port GPIOA
 
 /* USER CODE BEGIN Private defines */
 

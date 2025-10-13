@@ -27,7 +27,20 @@
             "serverArgs": [
                 "-m","0",
             ],
-            "preLaunchTask": "Build Debug"
+            "preLaunchTask": "Build Debug",
+            "swoConfig": {
+                "enabled": true,
+                "cpuFrequency": 8000000,
+                "swoFrequency": 2000000,
+                "source": "probe",
+                "decoders": [
+                    {
+                        "label": "ITM Port 0",
+                        "port": 0,
+                        "type": "console"
+                    }
+                ]
+            }
             /* If you use external loader, add additional arguments */
             //"serverArgs": ["--extload", "path/to/ext/loader.stldr"],
         },

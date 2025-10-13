@@ -7,16 +7,18 @@ A vehicle wiring harness controller firmware for the STM32F103C8T6 microcontroll
 - **MCU**: STM32F103C8T6 (ARM Cortex-M3)
 - **Flash**: 64KB
 - **RAM**: 20KB
-- **Clock**: 8MHz HSI (no external crystal)
+- **Clock**: 72MHz (8MHz HSE + PLL x9) for optimal CAN timing
 
 ## Features
 
-- CAN bus communication (142857 baud)
-- Dual UART interfaces (USART1/USART2) with DMA
-- Vehicle control inputs: Forward, Reverse, Eco mode, Foot switch, Brake
-- Kelly motor controller protocol support
-- Telemetry data management
-- LED status indicators
+- **CAN bus communication**: 500kbaud with real-time switch monitoring and keepalive
+- **Dual UART interfaces**: USART1/USART2 with DMA for Kelly motor controller telemetry
+- **Vehicle control inputs**: Interrupt-driven switch monitoring (Forward, Reverse, Eco mode, Foot switch, Brake)
+- **Kelly motor controller protocol support**: Full telemetry processing and CAN publishing
+- **Real-time switch events**: Immediate CAN transmission on any switch state change
+- **System keepalive**: 5-second heartbeat CAN messages with uptime and status
+- **LED status indicators**: CAN activity, switch events, and system health
+- **SWO (Serial Wire Output) debugging**: Non-intrusive debug output when UART ports are occupied
 
 ## Prerequisites
 
@@ -180,9 +182,54 @@ openocd -f interface/stlink.cfg -f target/stm32f1x.cfg
   - "Tasks: Run Task" → "Build + Flash"
   - "Developer: Reload Window" (if CMake issues)
 
-#### Serial Debugging
+#### SWO (Serial Wire Output) Debugging
 
-Monitor UART output:
+This project supports SWO debugging for non-intrusive debug output when UART ports are occupied by application communication (Kelly motor controllers).
+
+**Hardware Setup:**
+- ST-Link debugger connected via SWD interface
+- SWO pin (PB3/TRACESWO) available for debug output
+- 8MHz CPU frequency (HSI oscillator)
+
+**VS Code SWO Configuration:**
+SWO is pre-configured in `.vscode/launch.json` with:
+- CPU Frequency: 8MHz
+- SWO Frequency: 2MHz
+- ITM Port 0 for console output
+
+**Using SWO Debug:**
+1. Build and start debugging (F5 in VS Code)
+2. Debug messages appear in the "SWO: ITM Port 0" output panel
+3. Use debug macros in your code:
+
+```cpp
+#include "swo_debug.h"
+
+// Application-specific logging
+SWO_LOG_INFO("System initialized");
+SWO_LOG_CAN("Message sent");
+SWO_LOG_KELLY("Controller connected");
+SWO_LOG_ERROR("Critical error occurred");
+
+// General debugging
+SWO_DEBUG("Value: %d, Status: %s\n", value, status);
+```
+
+**Manual SWO Setup (if not using VS Code):**
+```bash
+# Start OpenOCD with SWO support
+openocd -f interface/stlink.cfg -f target/stm32f1x.cfg \
+  -c "tpiu config internal /tmp/swo.log uart off 8000000"
+
+# Monitor SWO output
+tail -f /tmp/swo.log
+```
+
+#### UART Debugging (Limited Use)
+
+**Note:** UART ports are typically occupied by Kelly motor controller communication. Use SWO debugging instead.
+
+If UART debugging is needed for testing:
 
 ```bash
 # USART1 (typically on PA9/PA10)
@@ -213,13 +260,15 @@ wiring_harness/
 │   │   ├── can_publisher.h
 │   │   ├── kelly_protocol.h
 │   │   ├── telemetry_manager.h
-│   │   └── uart_dma_handler.h
+│   │   ├── uart_dma_handler.h
+│   │   └── swo_debug.h         # SWO debugging utilities
 │   └── Src/                    # Source files
 │       ├── main.cpp            # Main application
 │       ├── can_publisher.cpp
 │       ├── kelly_protocol.cpp
 │       ├── telemetry_manager.cpp
 │       ├── uart_dma_handler.cpp
+│       ├── swo_debug.cpp       # SWO debugging implementation
 │       └── stm32f1xx_*.c       # HAL integration
 └── Drivers/                    # STM32 HAL and CMSIS
     ├── STM32F1xx_HAL_Driver/
@@ -245,10 +294,86 @@ wiring_harness/
 ### Pin Configuration
 
 Key pins (see `wiring_harness.ioc` for complete mapping):
-- **CAN**: PB8 (RX), PB9 (TX)
-- **USART1**: PA9 (TX), PA10 (RX)
-- **USART2**: PA2 (TX), PA3 (RX)
+- **CAN**: PA11 (RX), PA12 (TX)
+- **USART1**: PA9 (TX), PA10 (RX) - Kelly Controller 1
+- **USART2**: PA2 (TX), PA3 (RX) - Kelly Controller 2  
+- **USART3**: PB10 (TX), PB11 (RX) - Debug UART
 - **SWD**: PA13 (SWDIO), PA14 (SWCLK)
+- **Vehicle Switches** (all on GPIOB with internal pullups):
+  - PB0: BRAKE_12V_UC (Brake switch input)
+  - PB1: ECO_SW_UC (Eco mode switch)
+  - PB13: REV_SW_UC (Reverse switch)
+  - PB14: FOOT_SW_UC (Foot switch)
+  - PB15: FWD_SW_IN (Forward switch)
+
+## Vehicle Switch Monitoring
+
+The firmware provides **interrupt-driven switch monitoring** with immediate CAN messaging when any vehicle switch changes state.
+
+### Switch Configuration
+
+All vehicle switches are configured as:
+- **Input mode**: GPIO_MODE_IT_RISING_FALLING (interrupt on both edges)
+- **Pull configuration**: GPIO_PULLUP (internal pullups enabled)  
+- **Logic**: Active LOW (switch closed = 0V, switch open = 3.3V)
+- **Debouncing**: 50ms software debouncing to prevent switch bounce
+
+### CAN Message Formats
+
+#### Switch State Message (CAN ID: 0x500)
+**Triggered**: Immediately when any switch changes state  
+**Frequency**: Event-driven (real-time)
+
+| Byte | Description | Format |
+|------|-------------|--------|
+| 0 | Message signature | 0x5A |
+| 1 | Switch states (packed bits) | Bit 0: Brake<br>Bit 1: Eco<br>Bit 2: Reverse<br>Bit 3: Foot<br>Bit 4: Forward<br>Bits 5-7: Reserved |
+| 2-5 | Timestamp (HAL_GetTick()) | 32-bit little-endian |
+| 6 | Reserved | 0x00 |
+| 7 | End marker | 0xFF |
+
+**Example**: Switch states byte = 0b00010110 means:
+- Brake: OFF (bit 0 = 0)
+- Eco: ON (bit 1 = 1) 
+- Reverse: ON (bit 2 = 1)
+- Foot: OFF (bit 3 = 0)
+- Forward: ON (bit 4 = 1)
+
+#### Keepalive Message (CAN ID: 0x600)
+**Triggered**: Every 5 seconds  
+**Purpose**: System health monitoring and uptime reporting
+
+| Byte | Description | Format |
+|------|-------------|--------|
+| 0-1 | Message signature | 0xAA55 |
+| 2-5 | System uptime (HAL_GetTick()) | 32-bit little-endian (milliseconds) |
+| 6 | System status | 0x01 = OK, 0x00 = Error |
+| 7 | Reserved | 0x00 |
+
+### Visual Indicators
+
+- **CAN_LED_2_Y (PA4)**: Flashes briefly (2ms) when any switch event occurs
+- **CAN_LED_1_G (PA1)**: Toggles on regular CAN transmission success
+- **Built-in LED (PC13)**: Heartbeat every 500ms (system alive indicator)
+
+### Integration Example
+
+```cpp
+// CAN message handler example for receiving switch states
+void handle_switch_message(uint8_t* data) {
+    if (data[0] == 0x5A) {  // Verify signature
+        bool brake_pressed = data[1] & 0x01;
+        bool eco_mode = (data[1] >> 1) & 0x01;
+        bool reverse_selected = (data[1] >> 2) & 0x01;
+        bool foot_switch_pressed = (data[1] >> 3) & 0x01;
+        bool forward_selected = (data[1] >> 4) & 0x01;
+        
+        uint32_t timestamp = data[2] | (data[3] << 8) | (data[4] << 16) | (data[5] << 24);
+        
+        // Process switch states...
+    }
+}
+```
 
 ## Troubleshooting
 
@@ -290,6 +415,32 @@ Key pins (see `wiring_harness.ioc` for complete mapping):
    - Install "Cortex-Debug" extension
    - Ensure ST-Link is connected and detected: `lsusb | grep STM`
    - Check that executable path exists: `ls -la build/debug/wiring_harness.elf`
+
+### ST-Link Connection Issues
+
+1. **"ST-LINK: GDB Server Quit Unexpectedly"**:
+   - Check ST-Link USB connection: `lsusb | grep -i stm`
+   - Install ST-Link tools: `sudo apt install stlink-tools`
+   - Try connecting manually: `st-info --probe`
+   - Check ST-Link firmware version and update if needed
+
+2. **ST-Link not detected**:
+   - Unplug and reconnect ST-Link USB cable
+   - Try different USB port
+   - Check if ST-Link is recognized: `dmesg | tail -20`
+   - Install udev rules: `sudo apt install stlink-tools` (includes udev rules)
+
+3. **Target not found**:
+   - Check SWD connections (SWDIO/PA13, SWCLK/PA14, GND, 3.3V)
+   - Ensure target MCU is powered
+   - Try holding RESET while connecting
+   - Check for proper wiring and no shorts
+
+4. **SWO debugging not working**:
+   - Verify SWO pin (PB3/TRACESWO) is not used by application
+   - Check SWO frequency matches CPU frequency (8MHz)
+   - Ensure ITM Port 0 is enabled in VS Code SWO decoder configuration
+   - Try lower SWO frequency if connection is unstable
 
 ## License
 

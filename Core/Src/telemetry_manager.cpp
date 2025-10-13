@@ -77,9 +77,10 @@ bool telemetry_manager_start(telemetry_manager_t *manager)
         return false;
     }
     
-    // Start CAN publisher
-    if (!can_publisher_start(manager->can_publisher)) {
-        return false;
+    // Skip can_publisher_start since CAN is already properly configured and started in main()
+    // Just mark the can_publisher as enabled
+    if (manager->can_publisher) {
+        manager->can_publisher->config.enabled = true;
     }
     
     // Set running status

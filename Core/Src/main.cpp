@@ -25,6 +25,12 @@
 #include "kelly_protocol.h"
 #include "uart_dma_handler.h"
 #include "can_publisher.h"
+#include "swo_debug.h"
+#include "switch_monitor.h"
+#include "can_manager.h"
+#include "temperature_monitor.h"
+#include "crc8.h"
+#include "broadcast_handler.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -43,15 +49,30 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+
 CAN_HandleTypeDef hcan;
+
+CRC_HandleTypeDef hcrc;
 
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
+UART_HandleTypeDef huart3;
 DMA_HandleTypeDef hdma_usart1_rx;
 DMA_HandleTypeDef hdma_usart2_rx;
 
 /* USER CODE BEGIN PV */
+/* Module instances */
+static switch_monitor_t switch_monitor;
+static can_manager_t can_manager;
+static temperature_monitor_t temperature_monitor;
+static broadcast_handler_t broadcast_handler;
 
+/* Global telemetry manager instance (extern declaration in telemetry_manager.h) */
+extern telemetry_manager_t telemetry_manager;
+
+/* Make temperature monitor accessible to can_manager */
+temperature_monitor_t* g_temperature_monitor = &temperature_monitor;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -61,15 +82,17 @@ static void MX_DMA_Init(void);
 static void MX_CAN_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_USART3_UART_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_CRC_Init(void);
 /* USER CODE BEGIN PFP */
-
+static bool system_modules_init(void);
+static void system_modules_process(void);
+static bool system_can_rx_callback(uint32_t can_id, const uint8_t *data, uint8_t length);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
-/* Global telemetry manager instance (extern declaration in telemetry_manager.h) */
-extern telemetry_manager_t telemetry_manager;
 
 /* USER CODE END 0 */
 
@@ -106,31 +129,45 @@ int main(void)
   MX_CAN_Init();
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
+  MX_USART3_UART_Init();
+  MX_ADC1_Init();
+  MX_CRC_Init();
   /* USER CODE BEGIN 2 */
   
-  /* Initialize telemetry manager */
-  if (!telemetry_manager_init(&telemetry_manager, &huart1, &huart2, 
-                              &hdma_usart1_rx, &hdma_usart2_rx, &hcan)) {
+  /* Initialize system modules */
+  if (!system_modules_init()) {
     Error_Handler();
   }
   
-  /* Start telemetry manager */
-  if (!telemetry_manager_start(&telemetry_manager)) {
-    Error_Handler();
+  /* Startup LED sequence - show successful initialization */
+  for (int i = 0; i < 3; i++) {
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET); // LED ON 
+    HAL_Delay(100);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);   // LED OFF
+    HAL_Delay(100);
   }
   
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+  
+  static uint32_t last_heartbeat = 0;
+  
   while (1)
   {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
     
-    /* Main telemetry processing loop */
-    telemetry_manager_process(&telemetry_manager);
+    /* Process all system modules */
+    system_modules_process();
+    
+    /* Heartbeat LED every 500ms */
+    if (HAL_GetTick() - last_heartbeat >= 500) {
+      last_heartbeat = HAL_GetTick();
+      HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);  // Built-in LED (active low)
+    }
     
     /* Small delay to prevent excessive CPU usage */
     HAL_Delay(1);
@@ -147,14 +184,18 @@ void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
 
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+  RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -164,12 +205,18 @@ void SystemClock_Config(void)
   */
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
                               |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC;
+  PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV6;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
   }
@@ -191,15 +238,15 @@ static void MX_CAN_Init(void)
 
   /* USER CODE END CAN_Init 1 */
   hcan.Instance = CAN1;
-  hcan.Init.Prescaler = 4;
+  hcan.Init.Prescaler = 9;
   hcan.Init.Mode = CAN_MODE_NORMAL;
   hcan.Init.SyncJumpWidth = CAN_SJW_1TQ;
-  hcan.Init.TimeSeg1 = CAN_BS1_11TQ;
-  hcan.Init.TimeSeg2 = CAN_BS2_2TQ;
+  hcan.Init.TimeSeg1 = CAN_BS1_3TQ;
+  hcan.Init.TimeSeg2 = CAN_BS2_4TQ;
   hcan.Init.TimeTriggeredMode = DISABLE;
-  hcan.Init.AutoBusOff = DISABLE;
+  hcan.Init.AutoBusOff = ENABLE;     // Let peripheral recover automatically
   hcan.Init.AutoWakeUp = DISABLE;
-  hcan.Init.AutoRetransmission = DISABLE;
+  hcan.Init.AutoRetransmission = ENABLE;  // Enable retransmission for reliability
   hcan.Init.ReceiveFifoLocked = DISABLE;
   hcan.Init.TransmitFifoPriority = DISABLE;
   if (HAL_CAN_Init(&hcan) != HAL_OK)
@@ -279,6 +326,39 @@ static void MX_USART2_UART_Init(void)
 }
 
 /**
+ * @brief USART3 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_USART3_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART3_Init 0 */
+
+  /* USER CODE END USART3_Init 0 */
+
+  /* USER CODE BEGIN USART3_Init 1 */
+
+  /* USER CODE END USART3_Init 1 */
+  huart3.Instance = USART3;
+  huart3.Init.BaudRate = 115200;
+  huart3.Init.WordLength = UART_WORDLENGTH_8B;
+  huart3.Init.StopBits = UART_STOPBITS_1;
+  huart3.Init.Parity = UART_PARITY_NONE;
+  huart3.Init.Mode = UART_MODE_TX_RX;
+  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART3_Init 2 */
+
+  /* USER CODE END USART3_Init 2 */
+
+}
+
+/**
   * Enable DMA controller clock
   */
 static void MX_DMA_Init(void)
@@ -310,8 +390,10 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOD_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, CAN_LED_1_Y_Pin|CAN_LED_1_G_Pin|CAN_LED_2_Y_Pin|CAN_LED_2_G_Pin, GPIO_PIN_RESET);
@@ -323,22 +405,217 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : BRAKE_12V_UC_Pin ECO_SW_UC_Pin REV_SW_UC_Pin FOOT_SW_UC_Pin
-                           FWD_SW_IN_Pin */
-  GPIO_InitStruct.Pin = BRAKE_12V_UC_Pin|ECO_SW_UC_Pin|REV_SW_UC_Pin|FOOT_SW_UC_Pin
-                          |FWD_SW_IN_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  /* Note: Switch GPIO configuration now handled by switch_monitor module */
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
+  
+  /* Configure PC13 as output for built-in LED (Blue Pill) */
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET); // Start with LED off (active low)
+  GPIO_InitStruct.Pin = GPIO_PIN_13;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
 
+/**
+ * @brief Initialize all system modules
+ * @return true if all modules initialized successfully
+ */
+static bool system_modules_init(void) {
+  /* Initialize temperature monitor */
+  if (!temperature_monitor_init(&temperature_monitor, &hadc1)) {
+    return false;
+  }
+  
+  /* Start temperature monitoring */
+  if (!temperature_monitor_start(&temperature_monitor)) {
+    return false;
+  }
+  
+  /* Initialize CAN manager */
+  if (!can_manager_init(&can_manager, &hcan)) {
+    return false;
+  }
+  
+  /* Start CAN manager */
+  if (!can_manager_start(&can_manager)) {
+    return false;
+  }
+  
+  /* Initialize switch monitor with LED feedback */
+  if (!switch_monitor_init(&switch_monitor, &hcan, GPIOA, CAN_LED_1_Y_Pin)) {
+    return false;
+  }
+  
+  /* Initialize telemetry manager */
+  if (!telemetry_manager_init(&telemetry_manager, &huart1, &huart2, 
+                              &hdma_usart1_rx, &hdma_usart2_rx, &hcan)) {
+    return false;
+  }
+  
+  /* Start telemetry manager */
+  if (!telemetry_manager_start(&telemetry_manager)) {
+    return false;
+  }
+  
+  /* Initialize broadcast handler */
+  if (!broadcast_handler_init(&broadcast_handler, &can_manager)) {
+    return false;
+  }
+  
+  /* Connect temperature monitor to broadcast handler */
+  broadcast_handler_set_temp_monitor(&broadcast_handler, &temperature_monitor);
+  
+  /* Set CAN manager system status to OK */
+  can_manager_set_system_status(&can_manager, CAN_SYSTEM_STATUS_OK);
+  
+  /* Set up CAN receive callback for switch queries */
+  can_manager_set_rx_callback(&can_manager, system_can_rx_callback);
+  
+  return true;
+}
+
+/**
+ * @brief Process all system modules
+ * Called from main loop to handle all module processing
+ */
+static void system_modules_process(void) {
+  /* Read temperature periodically (every 1 second) */
+  static uint32_t last_temp_read = 0;
+  if (HAL_GetTick() - last_temp_read >= 1000) {
+    last_temp_read = HAL_GetTick();
+    temperature_monitor_read(&temperature_monitor);
+  }
+  
+  /* Process CAN manager (handles keepalive) */
+  can_manager_process(&can_manager);
+  
+  /* Process switch monitor (handles GPIO polling and CAN messaging) */
+  switch_monitor_process(&switch_monitor);
+  
+  /* Process telemetry manager (handles Kelly controller communication) */
+  telemetry_manager_process(&telemetry_manager);
+}
+
+/**
+ * @brief CAN message received callback
+ * Routes incoming CAN messages to appropriate modules
+ */
+static bool system_can_rx_callback(uint32_t can_id, const uint8_t *data, uint8_t length) {
+  /* Check if broadcast handler wants to handle this message */
+  if (broadcast_handler_process_message(&broadcast_handler, can_id, data, length)) {
+    return true;  // Message was handled by broadcast handler
+  }
+  
+  /* Check if switch monitor wants to handle this message */
+  if (switch_monitor_process_can_message(&switch_monitor, can_id, data, length)) {
+    return true;  // Message was handled by switch monitor
+  }
+  
+  /* Add other module handlers here in the future */
+  // if (other_module_process_can_message(&other_module, can_id, data, length)) {
+  //   return true;
+  // }
+  
+  return false;  // Message not handled by any module
+}
+
+/**
+ * @brief CAN RX FIFO 0 message pending callback
+ * Called when a CAN message is received
+ */
+void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
+  CAN_RxHeaderTypeDef rx_header;
+  uint8_t rx_data[8];
+  
+  /* Get the message */
+  if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &rx_header, rx_data) == HAL_OK) {
+    /* Call the system callback if registered */
+    if (can_manager.rx_callback) {
+      can_manager.rx_callback(rx_header.StdId, rx_data, rx_header.DLC);
+    }
+  }
+}
+
 /* USER CODE END 4 */
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Common config
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 1;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Regular Channel
+  */
+  sConfig.Channel = ADC_CHANNEL_TEMPSENSOR;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_239CYCLES_5;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief CRC Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_CRC_Init(void)
+{
+
+  /* USER CODE BEGIN CRC_Init 0 */
+
+  /* USER CODE END CRC_Init 0 */
+
+  /* USER CODE BEGIN CRC_Init 1 */
+
+  /* USER CODE END CRC_Init 1 */
+  hcrc.Instance = CRC;
+  if (HAL_CRC_Init(&hcrc) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN CRC_Init 2 */
+
+  /* USER CODE END CRC_Init 2 */
+
+}
 
 /**
   * @brief  This function is executed in case of error occurrence.
