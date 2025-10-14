@@ -5,6 +5,7 @@
 
 #include "switch_monitor.h"
 #include "main.h"  // For pin definitions
+#include "debug_uart.h"  // For debug output
 
 /* Forward declarations of static functions */
 static uint8_t switch_monitor_read_gpio_states(switch_monitor_t *monitor);
@@ -63,14 +64,14 @@ bool switch_monitor_init(switch_monitor_t *monitor,
 
 void switch_monitor_configure_gpio(switch_monitor_t *monitor) {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
-    
-    // Configure all switch pins as input with pulldown
-    GPIO_InitStruct.Pin = BRAKE_12V_UC_Pin | ECO_SW_UC_Pin | REV_SW_UC_Pin | 
+
+    // Configure all switch pins as input with no pull (external voltage divider handles pull)
+    GPIO_InitStruct.Pin = BRAKE_12V_UC_Pin | ECO_SW_UC_Pin | REV_SW_UC_Pin |
                          FOOT_SW_UC_Pin | FWD_SW_IN_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-    GPIO_InitStruct.Pull = GPIO_PULLDOWN;  // Pulldown for voltage divider inputs
+    GPIO_InitStruct.Pull = GPIO_NOPULL;  // No pull - hardware voltage dividers provide bias
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-    
+
     HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 }
 
@@ -95,7 +96,18 @@ void switch_monitor_process(switch_monitor_t *monitor) {
     if (switch_monitor_state_changed(monitor)) {
         monitor->last_change_time = HAL_GetTick();
         monitor->state_changes++;
-        
+
+        // Debug output - show which switches changed
+        uint8_t changed_bits = monitor->current_state ^ monitor->previous_state;
+        debug_uart_puts(ANSI_COLOR_MAGENTA "[SWITCH] " ANSI_COLOR_RESET);
+        for (int i = 0; i < 5; i++) {
+            if (changed_bits & (1 << i)) {
+                const char *state = (monitor->current_state & (1 << i)) ? "ON" : "OFF";
+                DEBUG_PRINT("%s:%s ", monitor->switches[i].name, state);
+            }
+        }
+        DEBUG_PRINT("(0x%02X)\r\n", monitor->current_state);
+
         if (switch_monitor_send_can_message(monitor)) {
             monitor->messages_sent++;
             switch_monitor_update_led_feedback(monitor);

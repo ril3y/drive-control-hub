@@ -5,6 +5,9 @@ project(wiring_harness C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
+# Set executable suffix to .elf
+set(CMAKE_EXECUTABLE_SUFFIX ".elf")
+
 # Create executable
 add_executable(${PROJECT_NAME})
 
@@ -23,6 +26,7 @@ file(GLOB_RECURSE CXX_SOURCES
     "Core/Src/crc8.cpp"
     "Core/Src/broadcast_handler.cpp"
     "Core/Src/version.cpp"
+    "Core/Src/debug_uart.cpp"
 )
 
 # Add C++ sources to the executable

@@ -6,6 +6,7 @@
 #include "can_manager.h"
 #include "temperature_monitor.h"
 #include "crc8.h"
+#include "debug_uart.h"
 
 /* External temperature monitor instance */
 extern temperature_monitor_t* g_temperature_monitor;
@@ -100,25 +101,27 @@ bool can_manager_send_message(can_manager_t *manager, uint32_t can_id, const uin
     if (!can_manager_is_initialized(manager) || !data || length > 8) {
         return false;
     }
-    
+
     CAN_TxHeaderTypeDef tx_header = {
         .StdId = can_id,
         .IDE   = CAN_ID_STD,
         .RTR   = CAN_RTR_DATA,
         .DLC   = length
     };
-    
+
     uint32_t mailbox;
     HAL_StatusTypeDef status = HAL_CAN_AddTxMessage(manager->hcan, &tx_header, (uint8_t*)data, &mailbox);
-    
+
     if (status == HAL_OK) {
         manager->stats.messages_sent++;
+        // Debug output removed to reduce spam - only RX messages shown
         return true;
     } else {
         manager->stats.messages_failed++;
         if (status == HAL_TIMEOUT) {
             manager->stats.tx_timeouts++;
         }
+        // Errors not printed - CAN needs ACK from another device to succeed
         return false;
     }
 }

@@ -31,6 +31,7 @@
 #include "temperature_monitor.h"
 #include "crc8.h"
 #include "broadcast_handler.h"
+#include "debug_uart.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -133,17 +134,30 @@ int main(void)
   MX_ADC1_Init();
   MX_CRC_Init();
   /* USER CODE BEGIN 2 */
-  
+
+  /* Initialize debug UART */
+  debug_uart_init(&huart3);
+  DEBUG_INFO("System startup...");
+  DEBUG_INFO("STM32F103C8T6 @ 72MHz");
+
   /* Initialize system modules */
+  DEBUG_INFO("Initializing system modules...");
   if (!system_modules_init()) {
+    DEBUG_ERROR("System module initialization failed!");
     Error_Handler();
   }
-  
+  DEBUG_INFO("System modules initialized successfully");
+  DEBUG_INFO("Entering main loop...");
+  DEBUG_PRINTLN("");
+
   /* Startup LED sequence - show successful initialization */
   for (int i = 0; i < 3; i++) {
-    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET); // LED ON 
+    // Flash all CAN LEDs to indicate successful boot
+    HAL_GPIO_WritePin(GPIOA, CAN_LED_1_Y_Pin | CAN_LED_1_G_Pin |
+                      CAN_LED_2_Y_Pin | CAN_LED_2_G_Pin, GPIO_PIN_SET);
     HAL_Delay(100);
-    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);   // LED OFF
+    HAL_GPIO_WritePin(GPIOA, CAN_LED_1_Y_Pin | CAN_LED_1_G_Pin |
+                      CAN_LED_2_Y_Pin | CAN_LED_2_G_Pin, GPIO_PIN_RESET);
     HAL_Delay(100);
   }
   
@@ -153,22 +167,58 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   
   static uint32_t last_heartbeat = 0;
-  
+  static uint32_t last_eco_toggle = 0;
+  static uint32_t last_debug_print = 0;
+
   while (1)
   {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    
+
     /* Process all system modules */
     system_modules_process();
-    
-    /* Heartbeat LED every 500ms */
+
+    /* Heartbeat LED every 500ms - use CAN_LED_1_Y */
     if (HAL_GetTick() - last_heartbeat >= 500) {
       last_heartbeat = HAL_GetTick();
-      HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);  // Built-in LED (active low)
+      HAL_GPIO_TogglePin(GPIOA, CAN_LED_1_Y_Pin);  // Heartbeat on Yellow LED 1
     }
-    
+
+    /* ECO test - toggle ECO_UC_GATE (PB2) every 5 seconds to measure ECO pin voltage */
+    if (HAL_GetTick() - last_eco_toggle >= 5000) {
+      last_eco_toggle = HAL_GetTick();
+      HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_2);  // Toggle ECO_UC_GATE
+      bool eco_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_2);
+      DEBUG_INFO("ECO_UC_GATE toggled: %s", eco_state ? "HIGH" : "LOW");
+    }
+
+    /* Periodic debug status output every 10 seconds */
+    if (HAL_GetTick() - last_debug_print >= 10000) {
+      last_debug_print = HAL_GetTick();
+
+      // Get CAN statistics
+      can_manager_stats_t can_stats;
+      can_manager_get_stats(&can_manager, &can_stats);
+
+      DEBUG_INFO("Uptime: %lu ms | CAN: %lu sent, %lu failed",
+                 HAL_GetTick(), can_stats.messages_sent, can_stats.messages_failed);
+
+      // Show current switch states (raw GPIO)
+      uint8_t switches = switch_monitor_get_states(&switch_monitor);
+      DEBUG_INFO("Switches: 0x%02X [BRK:%d ECO:%d REV:%d FOOT:%d FWD:%d]",
+                 switches,
+                 (switches & 0x01) ? 1 : 0,  // BRAKE (bit 0)
+                 (switches & 0x02) ? 1 : 0,  // ECO (bit 1)
+                 (switches & 0x04) ? 1 : 0,  // REVERSE (bit 2)
+                 (switches & 0x08) ? 1 : 0,  // FOOT (bit 3)
+                 (switches & 0x10) ? 1 : 0); // FORWARD (bit 4)
+
+      // Debug: Read PB15 directly
+      GPIO_PinState pb15_state = HAL_GPIO_ReadPin(FWD_SW_IN_GPIO_Port, FWD_SW_IN_Pin);
+      DEBUG_WARN("PB15 Direct Read: %s", pb15_state ? "HIGH" : "LOW");
+    }
+
     /* Small delay to prevent excessive CPU usage */
     HAL_Delay(1);
     
@@ -408,14 +458,14 @@ static void MX_GPIO_Init(void)
   /* Note: Switch GPIO configuration now handled by switch_monitor module */
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
-  
-  /* Configure PC13 as output for built-in LED (Blue Pill) */
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET); // Start with LED off (active low)
-  GPIO_InitStruct.Pin = GPIO_PIN_13;
+
+  /* Configure PB2 as output for ECO_UC_GATE */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, GPIO_PIN_RESET); // Start with ECO enabled (MOSFET off)
+  GPIO_InitStruct.Pin = GPIO_PIN_2;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE END MX_GPIO_Init_2 */
 }
@@ -485,11 +535,26 @@ static bool system_modules_init(void) {
  * Called from main loop to handle all module processing
  */
 static void system_modules_process(void) {
-  /* Read temperature periodically (every 1 second) */
+  /* Read temperature periodically (every 30 seconds for debug) */
   static uint32_t last_temp_read = 0;
+  static uint32_t last_temp_debug = 0;
+
+  // Read temperature every 1 second but only print every 30 seconds
   if (HAL_GetTick() - last_temp_read >= 1000) {
     last_temp_read = HAL_GetTick();
     temperature_monitor_read(&temperature_monitor);
+
+    // Only print debug every 30 seconds
+    if (HAL_GetTick() - last_temp_debug >= 30000) {
+      last_temp_debug = HAL_GetTick();
+      if (temperature_monitor_is_valid(&temperature_monitor)) {
+        int8_t temp_c = temperature_monitor_get_celsius_int(&temperature_monitor);
+        uint16_t adc_raw = temperature_monitor_get_adc_value(&temperature_monitor);
+        DEBUG_INFO("MCU Temp: %d°C (ADC: %u)", (int)temp_c, adc_raw);
+      } else {
+        DEBUG_WARN("Temperature read failed");
+      }
+    }
   }
   
   /* Process CAN manager (handles keepalive) */
@@ -532,9 +597,17 @@ static bool system_can_rx_callback(uint32_t can_id, const uint8_t *data, uint8_t
 void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
   CAN_RxHeaderTypeDef rx_header;
   uint8_t rx_data[8];
-  
+
   /* Get the message */
   if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &rx_header, rx_data) == HAL_OK) {
+    /* Debug output for received CAN message */
+    debug_uart_puts(ANSI_COLOR_CYAN "[CAN RX] " ANSI_COLOR_RESET);
+    DEBUG_PRINT("ID: 0x%03lX DLC: %d Data: ", rx_header.StdId, rx_header.DLC);
+    for (int i = 0; i < rx_header.DLC; i++) {
+      DEBUG_PRINT("%02X ", rx_data[i]);
+    }
+    DEBUG_PRINTLN("");
+
     /* Call the system callback if registered */
     if (can_manager.rx_callback) {
       can_manager.rx_callback(rx_header.StdId, rx_data, rx_header.DLC);
