@@ -27,6 +27,11 @@ file(GLOB_RECURSE CXX_SOURCES
     "Core/Src/broadcast_handler.cpp"
     "Core/Src/version.cpp"
     "Core/Src/debug_uart.cpp"
+    "Core/Src/can_diagnostics.cpp"
+    "Core/Src/debug_console.cpp"
+    "Core/Src/error_manager.cpp"
+    "Core/Src/heartbeat_manager.cpp"
+    "Core/Src/network_monitor.cpp"
 )
 
 # Add C++ sources to the executable

@@ -1,12 +1,21 @@
 /**
  * @file can_publisher.cpp
  * @brief CAN Frame Publisher Implementation
- * 
+ *
  * This file implements CAN frame construction and transmission functionality
  * for publishing Kelly motor controller telemetry data.
+ *
+ * Updated to conform to PROTOCOL.md specifications:
+ * - All messages are 8 bytes
+ * - Byte 0: Message signature
+ * - Byte 7: CRC8 checksum
+ * - Motor 1: 0x610 (basic), 0x611 (status)
+ * - Motor 2: 0x612 (basic), 0x613 (status)
  */
 
 #include "can_publisher.h"
+#include "can_protocol.h"  // For CRC and protocol helpers
+#include "kelly_protocol.h"  // For status/fault flag calculation
 #include "main.h"
 #include <string.h>
 
@@ -100,132 +109,216 @@ bool can_publisher_stop(can_publisher_t *publisher)
 }
 
 /**
- * @brief Publish CAN frame 0x101 (RPM + Throttle)
+ * @brief Publish Motor Basic Data (0x610 for Motor 1, 0x612 for Motor 2)
+ *
+ * Message format (optimized - no signature):
+ * [0-1] RPM (uint16_t, little-endian)
+ * [2-3] Current in 0.1A units (uint16_t, little-endian)
+ * [4] Motor temperature + 40°C (uint8_t)
+ * [5] Controller temperature + 40°C (uint8_t)
+ * [6] Throttle (0-100%)
+ * [7] CRC8
+ */
+bool can_publisher_publish_motor_basic(can_publisher_t *publisher,
+                                       const kelly_telemetry_t *telemetry,
+                                       uint8_t motor_id)
+{
+    if (!publisher || !telemetry || !publisher->config.enabled) {
+        return false;
+    }
+
+    if (motor_id != 1 && motor_id != 2) {
+        return false; // Invalid motor ID
+    }
+
+    // Determine CAN ID based on motor ID
+    uint32_t can_id = (motor_id == 1) ? CAN_FRAME_ID_MOTOR1_BASIC : CAN_FRAME_ID_MOTOR2_BASIC;
+
+    uint8_t can_data[8];
+
+    // Pack RPM (little-endian)
+    can_protocol_pack_uint16_le(telemetry->motor_rpm, &can_data[0]);
+
+    // Pack current in 0.1A units (convert from mA to 0.1A: divide by 100)
+    uint16_t current_0_1A = telemetry->phase_current_ma / 100;
+    can_protocol_pack_uint16_le(current_0_1A, &can_data[2]);
+
+    // Motor temperature (offset by +40°C)
+    can_data[4] = can_protocol_temp_to_can(telemetry->motor_temperature);
+
+    // Controller temperature (offset by +40°C)
+    can_data[5] = can_protocol_temp_to_can(telemetry->controller_temperature);
+
+    // Throttle percentage (0-100)
+    can_data[6] = can_protocol_clamp_percentage(telemetry->throttle_percent);
+
+    // Calculate and append CRC8
+    can_protocol_append_crc8(can_data);
+
+    // Transmit frame
+    bool success = can_publisher_transmit_frame(publisher, can_id, can_data, 8);
+
+    if (success) {
+        if (motor_id == 1) {
+            publisher->stats.frame_0x610_sent++;
+        } else {
+            publisher->stats.frame_0x612_sent++;
+        }
+    }
+
+    return success;
+}
+
+/**
+ * @brief Publish Motor Status Data (0x611 for Motor 1, 0x613 for Motor 2)
+ *
+ * Message format per PROTOCOL.md v1.4 (optimized - no signature byte):
+ * [0-1] Battery voltage in 0.1V units (uint16_t, little-endian)
+ * [2] Controller temperature + 40°C
+ * [3] PWM duty cycle (0-100%)
+ * [4] Status flags (8-bit bitfield)
+ * [5] Fault flags (8-bit bitfield)
+ * [6] Reserved
+ * [7] CRC8
+ *
+ * Status Flags (Byte 4):
+ * Bit 0: Regen Active (Kelly: not available, set to 0)
+ * Bit 1: Throttle Active (throttle_percent > 0)
+ * Bit 2: Current Limiting (Kelly: not available, set to 0)
+ * Bit 3: Voltage Limiting (Kelly: not available, set to 0)
+ * Bit 4: Hall Sensors OK (hall_a && hall_b && hall_c)
+ * Bit 5: Direction (1=Forward, 0=Reverse)
+ * Bit 6: Motor Running (motor_rpm > KELLY_RPM_RUNNING_THRESHOLD)
+ * Bit 7: Reserved (0)
+ *
+ * Fault Flags (Byte 5):
+ * Bit 0: Overvoltage
+ * Bit 1: Undervoltage
+ * Bit 2: Overcurrent
+ * Bit 3: Controller Overtemp
+ * Bit 4: Motor Overtemp
+ * Bit 5: Throttle Fault
+ * Bit 6: Hall Sensor Fault
+ * Bit 7: General Fault
+ */
+bool can_publisher_publish_motor_status(can_publisher_t *publisher,
+                                        const kelly_telemetry_t *telemetry,
+                                        uint8_t motor_id)
+{
+    if (!publisher || !telemetry || !publisher->config.enabled) {
+        return false;
+    }
+
+    if (motor_id != 1 && motor_id != 2) {
+        return false; // Invalid motor ID
+    }
+
+    // Determine CAN ID based on motor ID
+    uint32_t can_id = (motor_id == 1) ? CAN_FRAME_ID_MOTOR1_STATUS : CAN_FRAME_ID_MOTOR2_STATUS;
+
+    uint8_t can_data[8];
+
+    // Pack battery voltage (convert mV to 0.1V units: divide by 100)
+    uint16_t voltage_0_1v = telemetry->battery_voltage_mv / 100;
+    can_protocol_pack_uint16_le(voltage_0_1v, &can_data[0]);
+
+    // Controller temperature (offset by +40°C)
+    can_data[2] = can_protocol_temp_to_can(telemetry->controller_temperature);
+
+    // PWM duty cycle (0-100%)
+    // Kelly doesn't provide PWM directly, use pwm_duty_percent if available, otherwise throttle as estimate
+    can_data[3] = can_protocol_clamp_percentage(
+        (telemetry->pwm_duty_percent > 0) ? telemetry->pwm_duty_percent : telemetry->throttle_percent
+    );
+
+    // Status flags - calculated from telemetry data
+    can_data[4] = kelly_calculate_status_flags(telemetry);
+
+    // Fault flags - calculated from telemetry data
+    can_data[5] = kelly_calculate_fault_flags(telemetry);
+
+    // Reserved
+    can_data[6] = 0x00;
+
+    // Calculate and append CRC8
+    can_protocol_append_crc8(can_data);
+
+    // Transmit frame
+    bool success = can_publisher_transmit_frame(publisher, can_id, can_data, 8);
+
+    if (success) {
+        if (motor_id == 1) {
+            publisher->stats.frame_0x611_sent++;
+        } else {
+            publisher->stats.frame_0x613_sent++;
+        }
+    }
+
+    return success;
+}
+
+/* ========================================================================
+ * Legacy Function Wrappers (DEPRECATED - kept for backwards compatibility)
+ * ======================================================================== */
+
+/**
+ * @brief Legacy: Publish CAN frame 0x101 (now redirects to Motor 1 Basic)
+ * @deprecated Use can_publisher_publish_motor_basic() instead
  */
 bool can_publisher_publish_frame_0x101(can_publisher_t *publisher, const kelly_telemetry_t *telemetry)
 {
-    if (!publisher || !telemetry || !publisher->config.enabled) {
-        return false;
-    }
-
-    // Convert telemetry to CAN frame format
-    can_frame_0x101_t frame_data;
-    can_publisher_convert_to_frame_0x101(telemetry, &frame_data);
-    
-    // Pack frame data
-    uint8_t can_data[CAN_MAX_FRAME_LENGTH];
-    uint8_t can_length;
-    can_publisher_pack_frame_data(&frame_data, sizeof(frame_data), can_data, &can_length);
-    
-    // Validate frame data
-    if (!can_publisher_validate_frame_data(CAN_FRAME_ID_RPM_THROTTLE, can_data, can_length)) {
-        return false;
-    }
-    
-    // Transmit frame
-    bool success = can_publisher_transmit_frame(publisher, CAN_FRAME_ID_RPM_THROTTLE, can_data, can_length);
-    
-    if (success) {
-        publisher->stats.frame_0x101_sent++;
-    }
-    
-    return success;
+    return can_publisher_publish_motor_basic(publisher, telemetry, 1);
 }
 
 /**
- * @brief Publish CAN frame 0x102 (Temperature + Voltage)
+ * @brief Legacy: Publish CAN frame 0x102 (now redirects to Motor 1 Status)
+ * @deprecated Use can_publisher_publish_motor_status() instead
  */
 bool can_publisher_publish_frame_0x102(can_publisher_t *publisher, const kelly_telemetry_t *telemetry)
 {
-    if (!publisher || !telemetry || !publisher->config.enabled) {
-        return false;
-    }
-
-    // Convert telemetry to CAN frame format
-    can_frame_0x102_t frame_data;
-    can_publisher_convert_to_frame_0x102(telemetry, &frame_data);
-    
-    // Pack frame data
-    uint8_t can_data[CAN_MAX_FRAME_LENGTH];
-    uint8_t can_length;
-    can_publisher_pack_frame_data(&frame_data, sizeof(frame_data), can_data, &can_length);
-    
-    // Validate frame data
-    if (!can_publisher_validate_frame_data(CAN_FRAME_ID_TEMP_VOLTAGE, can_data, can_length)) {
-        return false;
-    }
-    
-    // Transmit frame
-    bool success = can_publisher_transmit_frame(publisher, CAN_FRAME_ID_TEMP_VOLTAGE, can_data, can_length);
-    
-    if (success) {
-        publisher->stats.frame_0x102_sent++;
-    }
-    
-    return success;
+    return can_publisher_publish_motor_status(publisher, telemetry, 1);
 }
 
 /**
- * @brief Publish CAN frame 0x103 (GPIO Status)
+ * @brief Legacy: Publish CAN frame 0x103 (GPIO Status)
+ * @deprecated GPIO status now handled by switch_monitor (0x500)
+ * @note This function is deprecated and does nothing. Use switch_monitor instead.
  */
 bool can_publisher_publish_frame_0x103(can_publisher_t *publisher, const gpio_inputs_t *gpio_inputs)
 {
-    if (!publisher || !gpio_inputs || !publisher->config.enabled) {
-        return false;
-    }
-
-    // Convert GPIO inputs to CAN frame format
-    can_frame_0x103_t frame_data;
-    can_publisher_convert_to_frame_0x103(gpio_inputs, &frame_data);
-    
-    // Pack frame data
-    uint8_t can_data[CAN_MAX_FRAME_LENGTH];
-    uint8_t can_length;
-    can_publisher_pack_frame_data(&frame_data, sizeof(frame_data), can_data, &can_length);
-    
-    // Validate frame data
-    if (!can_publisher_validate_frame_data(CAN_FRAME_ID_GPIO_STATUS, can_data, can_length)) {
-        return false;
-    }
-    
-    // Transmit frame
-    bool success = can_publisher_transmit_frame(publisher, CAN_FRAME_ID_GPIO_STATUS, can_data, can_length);
-    
-    if (success) {
-        publisher->stats.frame_0x103_sent++;
-    }
-    
-    return success;
+    // GPIO status is now handled by switch_monitor at CAN ID 0x500
+    // This function is kept for backwards compatibility but does nothing
+    return false;
 }
 
 /**
- * @brief Publish all CAN frames
+ * @brief Publish all CAN frames for Motor 1
+ * @note Updated to publish new protocol-compliant messages (0x610, 0x611)
+ *       GPIO status (0x500) is now handled by switch_monitor
  */
-uint8_t can_publisher_publish_all_frames(can_publisher_t *publisher, 
+uint8_t can_publisher_publish_all_frames(can_publisher_t *publisher,
                                          const kelly_telemetry_t *telemetry,
                                          const gpio_inputs_t *gpio_inputs)
 {
-    if (!publisher || !telemetry || !gpio_inputs) {
+    if (!publisher || !telemetry) {
         return 0;
     }
 
     uint8_t frames_sent = 0;
-    
-    // Publish frame 0x101 (RPM + Throttle)
-    if (can_publisher_publish_frame_0x101(publisher, telemetry)) {
+
+    // Publish Motor 1 Basic Data (0x610)
+    if (can_publisher_publish_motor_basic(publisher, telemetry, 1)) {
         frames_sent++;
     }
-    
-    // Publish frame 0x102 (Temperature + Voltage)
-    if (can_publisher_publish_frame_0x102(publisher, telemetry)) {
+
+    // Publish Motor 1 Status Data (0x611)
+    if (can_publisher_publish_motor_status(publisher, telemetry, 1)) {
         frames_sent++;
     }
-    
-    // Publish frame 0x103 (GPIO Status)
-    if (can_publisher_publish_frame_0x103(publisher, gpio_inputs)) {
-        frames_sent++;
-    }
-    
+
+    // Note: GPIO status (0x500) is now published by switch_monitor
+    // Motor 2 data (0x612, 0x613) would need separate telemetry data
+
     return frames_sent;
 }
 
@@ -339,11 +432,11 @@ void can_publisher_read_gpio_inputs(gpio_inputs_t *gpio_inputs)
     if (!gpio_inputs) return;
     
     // Read GPIO pins based on main.h definitions
-    gpio_inputs->brake_12v = HAL_GPIO_ReadPin(BRAKE_12V_UC_GPIO_Port, BRAKE_12V_UC_Pin) ? 1 : 0;
-    gpio_inputs->eco_switch = HAL_GPIO_ReadPin(ECO_SW_UC_GPIO_Port, ECO_SW_UC_Pin) ? 1 : 0;
-    gpio_inputs->rev_switch = HAL_GPIO_ReadPin(REV_SW_UC_GPIO_Port, REV_SW_UC_Pin) ? 1 : 0;
-    gpio_inputs->foot_switch = HAL_GPIO_ReadPin(FOOT_SW_UC_GPIO_Port, FOOT_SW_UC_Pin) ? 1 : 0;
-    gpio_inputs->fwd_switch = HAL_GPIO_ReadPin(FWD_SW_IN_GPIO_Port, FWD_SW_IN_Pin) ? 1 : 0;
+    gpio_inputs->brake_12v = HAL_GPIO_ReadPin(BRAKE_UC_IN_GPIO_Port, BRAKE_UC_IN_Pin) ? 1 : 0;
+    gpio_inputs->eco_switch = HAL_GPIO_ReadPin(ECO_UC_IN_GPIO_Port, ECO_UC_IN_Pin) ? 1 : 0;
+    gpio_inputs->rev_switch = HAL_GPIO_ReadPin(REV_UC_IN_GPIO_Port, REV_UC_IN_Pin) ? 1 : 0;
+    gpio_inputs->foot_switch = HAL_GPIO_ReadPin(FOOTSW_UC_IN_GPIO_Port, FOOTSW_UC_IN_Pin) ? 1 : 0;
+    gpio_inputs->fwd_switch = HAL_GPIO_ReadPin(FWD_UC_IN_GPIO_Port, FWD_UC_IN_Pin) ? 1 : 0;
     gpio_inputs->reserved = 0;
 }
 
@@ -402,17 +495,13 @@ void can_publisher_pack_frame_data(const void *frame_data, uint8_t data_size,
 bool can_publisher_validate_frame_data(uint32_t frame_id, const uint8_t *data, uint8_t length)
 {
     if (!data) return false;
-    
+
     switch (frame_id) {
         case CAN_FRAME_ID_RPM_THROTTLE:
-            return length == CAN_FRAME_LENGTH_RPM_THROTTLE;
-            
         case CAN_FRAME_ID_TEMP_VOLTAGE:
-            return length == CAN_FRAME_LENGTH_TEMP_VOLTAGE;
-            
         case CAN_FRAME_ID_GPIO_STATUS:
-            return length == CAN_FRAME_LENGTH_GPIO_STATUS;
-            
+            return length == CAN_FRAME_LENGTH_MOTOR_DATA;
+
         default:
             return false;
     }

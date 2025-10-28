@@ -23,15 +23,19 @@ extern "C" {
 #include "stm32f1xx_hal.h"
 #include "kelly_protocol.h"
 
-/* CAN Frame IDs */
-#define CAN_FRAME_ID_RPM_THROTTLE       0x101
-#define CAN_FRAME_ID_TEMP_VOLTAGE       0x102
-#define CAN_FRAME_ID_GPIO_STATUS        0x103
+/* CAN Frame IDs (per PROTOCOL.md) */
+#define CAN_FRAME_ID_MOTOR1_BASIC       0x610  // Motor 1 basic data (RPM, current, temp, throttle)
+#define CAN_FRAME_ID_MOTOR1_STATUS      0x611  // Motor 1 status (voltage, etc.)
+#define CAN_FRAME_ID_MOTOR2_BASIC       0x612  // Motor 2 basic data
+#define CAN_FRAME_ID_MOTOR2_STATUS      0x613  // Motor 2 status
 
-/* CAN Frame Lengths */
-#define CAN_FRAME_LENGTH_RPM_THROTTLE   4
-#define CAN_FRAME_LENGTH_TEMP_VOLTAGE   4
-#define CAN_FRAME_LENGTH_GPIO_STATUS    1
+/* Legacy IDs (DEPRECATED - kept for reference) */
+#define CAN_FRAME_ID_RPM_THROTTLE       0x101  // Old ID - replaced by 0x610
+#define CAN_FRAME_ID_TEMP_VOLTAGE       0x102  // Old ID - replaced by 0x611
+#define CAN_FRAME_ID_GPIO_STATUS        0x103  // Old ID - removed (now handled by switch_monitor 0x500)
+
+/* CAN Frame Lengths (all protocol messages are 8 bytes) */
+#define CAN_FRAME_LENGTH_MOTOR_DATA     8
 
 /* CAN Configuration */
 #define CAN_MAX_FRAME_LENGTH            8
@@ -44,9 +48,10 @@ typedef struct {
     uint32_t frames_failed;
     uint32_t mailbox_full_errors;
     uint32_t timeout_errors;
-    uint32_t frame_0x101_sent;
-    uint32_t frame_0x102_sent;
-    uint32_t frame_0x103_sent;
+    uint32_t frame_0x610_sent;   // Motor 1 basic
+    uint32_t frame_0x611_sent;   // Motor 1 status
+    uint32_t frame_0x612_sent;   // Motor 2 basic
+    uint32_t frame_0x613_sent;   // Motor 2 status
 } can_publisher_stats_t;
 
 /* GPIO Input Structure for CAN Frame 0x103 */
@@ -126,27 +131,30 @@ bool can_publisher_start(can_publisher_t *publisher);
 bool can_publisher_stop(can_publisher_t *publisher);
 
 /**
- * @brief Publish CAN frame 0x101 (RPM + Throttle)
+ * @brief Publish CAN frame 0x610 (Motor 1 Basic Data)
  * @param publisher Pointer to CAN publisher instance
  * @param telemetry Pointer to Kelly telemetry data
+ * @param motor_id Motor ID (1 or 2)
  * @return true if frame published successfully, false otherwise
  */
+bool can_publisher_publish_motor_basic(can_publisher_t *publisher,
+                                       const kelly_telemetry_t *telemetry,
+                                       uint8_t motor_id);
+
+/**
+ * @brief Publish CAN frame 0x611 (Motor 1 Status Data)
+ * @param publisher Pointer to CAN publisher instance
+ * @param telemetry Pointer to Kelly telemetry data
+ * @param motor_id Motor ID (1 or 2)
+ * @return true if frame published successfully, false otherwise
+ */
+bool can_publisher_publish_motor_status(can_publisher_t *publisher,
+                                        const kelly_telemetry_t *telemetry,
+                                        uint8_t motor_id);
+
+/* Legacy function prototypes (DEPRECATED) */
 bool can_publisher_publish_frame_0x101(can_publisher_t *publisher, const kelly_telemetry_t *telemetry);
-
-/**
- * @brief Publish CAN frame 0x102 (Temperature + Voltage)
- * @param publisher Pointer to CAN publisher instance
- * @param telemetry Pointer to Kelly telemetry data
- * @return true if frame published successfully, false otherwise
- */
 bool can_publisher_publish_frame_0x102(can_publisher_t *publisher, const kelly_telemetry_t *telemetry);
-
-/**
- * @brief Publish CAN frame 0x103 (GPIO Status)
- * @param publisher Pointer to CAN publisher instance
- * @param gpio_inputs Pointer to GPIO input data
- * @return true if frame published successfully, false otherwise
- */
 bool can_publisher_publish_frame_0x103(can_publisher_t *publisher, const gpio_inputs_t *gpio_inputs);
 
 /**

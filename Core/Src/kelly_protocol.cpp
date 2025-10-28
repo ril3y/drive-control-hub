@@ -173,7 +173,11 @@ bool kelly_parse_packet_3a(const kelly_packet_3a_t *packet, kelly_telemetry_t *t
     telemetry->hall_a = packet->hall_a ? 1 : 0;
     telemetry->hall_b = packet->hall_b ? 1 : 0;
     telemetry->hall_c = packet->hall_c ? 1 : 0;
-    
+
+    // Extract direction states
+    telemetry->setting_dir = packet->setting_dir ? 1 : 0;
+    telemetry->actual_dir = packet->actual_dir ? 1 : 0;
+
     telemetry->valid = true;
     return true;
 }
@@ -268,6 +272,103 @@ void kelly_parser_get_stats(const kelly_parser_t *parser, uint32_t *packets_rece
     
     if (packets_received) *packets_received = parser->packets_received;
     if (packets_invalid) *packets_invalid = parser->packets_invalid;
+}
+
+/**
+ * @brief Calculate motor status flags from telemetry data
+ */
+uint8_t kelly_calculate_status_flags(const kelly_telemetry_t *telemetry)
+{
+    if (!telemetry) return 0x00;
+
+    uint8_t flags = 0x00;
+
+    // Bit 0: Regen Active (not available from Kelly)
+    // Leave as 0
+
+    // Bit 1: Throttle Active (throttle_percent > 0)
+    if (telemetry->throttle_percent > 0) {
+        flags |= (1 << 1);
+    }
+
+    // Bit 2: Current Limiting (not available from Kelly)
+    // Leave as 0
+
+    // Bit 3: Voltage Limiting (not available from Kelly)
+    // Leave as 0
+
+    // Bit 4: Hall Sensors OK (all three hall sensors must be active)
+    if (telemetry->hall_a && telemetry->hall_b && telemetry->hall_c) {
+        flags |= (1 << 4);
+    }
+
+    // Bit 5: Direction (actual_dir: 1=Forward, 0=Reverse)
+    if (telemetry->actual_dir) {
+        flags |= (1 << 5);
+    }
+
+    // Bit 6: Motor Running (motor_rpm > KELLY_RPM_RUNNING_THRESHOLD)
+    if (telemetry->motor_rpm > KELLY_RPM_RUNNING_THRESHOLD) {
+        flags |= (1 << 6);
+    }
+
+    // Bit 7: Reserved
+    // Leave as 0
+
+    return flags;
+}
+
+/**
+ * @brief Calculate motor fault flags from telemetry data
+ */
+uint8_t kelly_calculate_fault_flags(const kelly_telemetry_t *telemetry)
+{
+    if (!telemetry) return 0x00;
+
+    uint8_t flags = 0x00;
+
+    // Bit 0: Overvoltage (battery_voltage_mv > OVERVOLTAGE_THRESHOLD)
+    if (telemetry->battery_voltage_mv > KELLY_OVERVOLTAGE_THRESHOLD_MV) {
+        flags |= (1 << 0);
+    }
+
+    // Bit 1: Undervoltage (battery_voltage_mv < UNDERVOLTAGE_THRESHOLD)
+    if (telemetry->battery_voltage_mv < KELLY_UNDERVOLTAGE_THRESHOLD_MV) {
+        flags |= (1 << 1);
+    }
+
+    // Bit 2: Overcurrent (phase_current_ma > OVERCURRENT_THRESHOLD)
+    if (telemetry->phase_current_ma > KELLY_OVERCURRENT_THRESHOLD_MA) {
+        flags |= (1 << 2);
+    }
+
+    // Bit 3: Controller Overtemp (controller_temperature > CONTROLLER_TEMP_MAX)
+    if (telemetry->controller_temperature > KELLY_CONTROLLER_TEMP_MAX) {
+        flags |= (1 << 3);
+    }
+
+    // Bit 4: Motor Overtemp (motor_temperature > MOTOR_TEMP_MAX)
+    if (telemetry->motor_temperature > KELLY_MOTOR_TEMP_MAX) {
+        flags |= (1 << 4);
+    }
+
+    // Bit 5: Throttle Fault (throttle_percent > 90 && motor_rpm == 0)
+    if (telemetry->throttle_percent > KELLY_THROTTLE_FAULT_THRESHOLD &&
+        telemetry->motor_rpm == 0) {
+        flags |= (1 << 5);
+    }
+
+    // Bit 6: Hall Sensor Fault (!(hall_a && hall_b && hall_c))
+    if (!(telemetry->hall_a && telemetry->hall_b && telemetry->hall_c)) {
+        flags |= (1 << 6);
+    }
+
+    // Bit 7: General Fault (any other bit set in fault_flags)
+    if (flags != 0x00) {
+        flags |= (1 << 7);
+    }
+
+    return flags;
 }
 
 /**
