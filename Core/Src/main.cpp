@@ -32,6 +32,9 @@
 #include "crc8.h"
 #include "broadcast_handler.h"
 #include "debug_uart.h"
+#include "can_diagnostics.h"
+#include "debug_console.h"
+#include "meter_capture.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -56,6 +59,9 @@ CAN_HandleTypeDef hcan;
 
 CRC_HandleTypeDef hcrc;
 
+TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
+
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 UART_HandleTypeDef huart3;
@@ -68,6 +74,7 @@ static switch_monitor_t switch_monitor;
 static can_manager_t can_manager;
 static temperature_monitor_t temperature_monitor;
 static broadcast_handler_t broadcast_handler;
+static meter_capture_t meter_capture;
 
 /* Global telemetry manager instance (extern declaration in telemetry_manager.h) */
 extern telemetry_manager_t telemetry_manager;
@@ -86,6 +93,8 @@ static void MX_USART2_UART_Init(void);
 static void MX_USART3_UART_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_CRC_Init(void);
+static void MX_TIM2_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 static bool system_modules_init(void);
 static void system_modules_process(void);
@@ -133,6 +142,8 @@ int main(void)
   MX_USART3_UART_Init();
   MX_ADC1_Init();
   MX_CRC_Init();
+  MX_TIM2_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
 
   /* Initialize debug UART */
@@ -165,10 +176,10 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  
+
   static uint32_t last_heartbeat = 0;
-  static uint32_t last_eco_toggle = 0;
   static uint32_t last_debug_print = 0;
+  static uint32_t last_can_diag_print = 0;
 
   while (1)
   {
@@ -183,14 +194,6 @@ int main(void)
     if (HAL_GetTick() - last_heartbeat >= 500) {
       last_heartbeat = HAL_GetTick();
       HAL_GPIO_TogglePin(GPIOA, CAN_LED_1_Y_Pin);  // Heartbeat on Yellow LED 1
-    }
-
-    /* ECO test - toggle ECO_UC_GATE (PB2) every 5 seconds to measure ECO pin voltage */
-    if (HAL_GetTick() - last_eco_toggle >= 5000) {
-      last_eco_toggle = HAL_GetTick();
-      HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_2);  // Toggle ECO_UC_GATE
-      bool eco_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_2);
-      DEBUG_INFO("ECO_UC_GATE toggled: %s", eco_state ? "HIGH" : "LOW");
     }
 
     /* Periodic debug status output every 10 seconds */
@@ -215,8 +218,14 @@ int main(void)
                  (switches & 0x10) ? 1 : 0); // FORWARD (bit 4)
 
       // Debug: Read PB15 directly
-      GPIO_PinState pb15_state = HAL_GPIO_ReadPin(FWD_SW_IN_GPIO_Port, FWD_SW_IN_Pin);
+      GPIO_PinState pb15_state = HAL_GPIO_ReadPin(FWD_UC_IN_GPIO_Port, FWD_UC_IN_Pin);
       DEBUG_WARN("PB15 Direct Read: %s", pb15_state ? "HIGH" : "LOW");
+    }
+
+    /* Detailed CAN diagnostics every 30 seconds */
+    if (HAL_GetTick() - last_can_diag_print >= 30000) {
+      last_can_diag_print = HAL_GetTick();
+      can_diagnostics_print_full_status(&hcan);
     }
 
     /* Small delay to prevent excessive CPU usage */
@@ -503,11 +512,11 @@ static bool system_modules_init(void) {
   }
   
   /* Initialize telemetry manager */
-  if (!telemetry_manager_init(&telemetry_manager, &huart1, &huart2, 
+  if (!telemetry_manager_init(&telemetry_manager, &huart1, &huart2,
                               &hdma_usart1_rx, &hdma_usart2_rx, &hcan)) {
     return false;
   }
-  
+
   /* Start telemetry manager */
   if (!telemetry_manager_start(&telemetry_manager)) {
     return false;
@@ -520,13 +529,29 @@ static bool system_modules_init(void) {
   
   /* Connect temperature monitor to broadcast handler */
   broadcast_handler_set_temp_monitor(&broadcast_handler, &temperature_monitor);
-  
+
+  /* Initialize meter capture for motor speed sensing */
+  meter_capture_init(&meter_capture, 4, 1000);  // 4 pole pairs (8-pole motor), 1000ms timeout
+
+  /* Start meter capture on TIM2 (Motor 2) and TIM3 (Motor 1) */
+  if (!meter_capture_start(&meter_capture, &htim2, &htim3)) {
+    DEBUG_ERROR("Meter capture start failed!");
+    return false;
+  }
+  DEBUG_INFO("Meter capture initialized (PA7=M1, PB5=M2)");
+
   /* Set CAN manager system status to OK */
   can_manager_set_system_status(&can_manager, CAN_SYSTEM_STATUS_OK);
-  
+
   /* Set up CAN receive callback for switch queries */
   can_manager_set_rx_callback(&can_manager, system_can_rx_callback);
-  
+
+  /* Initialize CAN diagnostics */
+  can_diagnostics_init(&hcan);
+
+  /* Initialize debug console */
+  debug_console_init(&huart3, &hcan, &can_manager, &switch_monitor, &temperature_monitor);
+
   return true;
 }
 
@@ -559,12 +584,21 @@ static void system_modules_process(void) {
   
   /* Process CAN manager (handles keepalive) */
   can_manager_process(&can_manager);
-  
+
   /* Process switch monitor (handles GPIO polling and CAN messaging) */
   switch_monitor_process(&switch_monitor);
-  
+
   /* Process telemetry manager (handles Kelly controller communication) */
   telemetry_manager_process(&telemetry_manager);
+
+  /* Process meter capture (updates RPM measurements) */
+  meter_capture_process(&meter_capture);
+
+  /* Process CAN diagnostics (sends hello messages) */
+  can_diagnostics_process(&hcan);
+
+  /* Process debug console (check for keyboard commands) */
+  debug_console_process();
 }
 
 /**
@@ -600,17 +634,36 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
 
   /* Get the message */
   if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &rx_header, rx_data) == HAL_OK) {
-    /* Debug output for received CAN message */
-    debug_uart_puts(ANSI_COLOR_CYAN "[CAN RX] " ANSI_COLOR_RESET);
-    DEBUG_PRINT("ID: 0x%03lX DLC: %d Data: ", rx_header.StdId, rx_header.DLC);
-    for (int i = 0; i < rx_header.DLC; i++) {
-      DEBUG_PRINT("%02X ", rx_data[i]);
-    }
-    DEBUG_PRINTLN("");
+    /* Log message with full diagnostics */
+    bool is_extended = (rx_header.IDE == CAN_ID_EXT);
+    bool is_remote = (rx_header.RTR == CAN_RTR_REMOTE);
+    uint32_t can_id = is_extended ? rx_header.ExtId : rx_header.StdId;
+
+    can_diagnostics_log_rx_message(can_id, rx_data, rx_header.DLC, is_extended, is_remote);
 
     /* Call the system callback if registered */
     if (can_manager.rx_callback) {
-      can_manager.rx_callback(rx_header.StdId, rx_data, rx_header.DLC);
+      can_manager.rx_callback(can_id, rx_data, rx_header.DLC);
+    }
+  }
+}
+
+/**
+ * @brief TIM Input Capture callback - handles meter pulse measurements
+ * Called on every rising edge of meter pulse input
+ */
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim) {
+  /* Motor 1 meter signal on TIM3_CH2 (PA7) */
+  if (htim->Instance == TIM3) {
+    if (htim->Channel == HAL_TIM_ACTIVE_CHANNEL_2) {
+      meter_capture_tim3_ch2_callback(&meter_capture, htim);
+    }
+  }
+
+  /* Motor 2 meter signal on TIM2_CH2 (PB5) */
+  if (htim->Instance == TIM2) {
+    if (htim->Channel == HAL_TIM_ACTIVE_CHANNEL_2) {
+      meter_capture_tim2_ch2_callback(&meter_capture, htim);
     }
   }
 }

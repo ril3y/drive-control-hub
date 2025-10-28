@@ -1,7 +1,7 @@
 # Golf Cart CAN Protocol Specification
 
 **Version**: 1.4 (Optimized)
-**Date**: 2025-10-27
+**Date**: 2025-10-28
 **Application**: Golf Cart Vehicle Control Network
 
 ## Overview
@@ -43,6 +43,18 @@ uint8_t crc8(const uint8_t *data, size_t len) {
     return crc;
 }
 ```
+
+## Message Summary Table
+
+| CAN ID Range | Purpose | Message Count | Rate Range | Priority |
+|--------------|---------|---------------|------------|----------|
+| 0x500-0x50F | Switch States | 1 | Event + 1Hz | Critical |
+| 0x600-0x60F | System Heartbeats | 6 (0x600-0x605) | 1Hz | High |
+| 0x610-0x61F | Motor Controllers | 4 (0x610-0x613) | 1-10Hz | High |
+| 0x620-0x62F | BMS Data | 10 (0x620-0x629) | 0.5-10Hz | High |
+| 0x630-0x63F | Solar Charger | 8 (0x630-0x637) | 0.1-10Hz | Medium |
+
+**Total System CAN Load**: ~11,400 bps = 2.3% of 500kbps bus capacity
 
 ## System Error Codes
 
@@ -139,14 +151,20 @@ Error codes are 8-bit values organized by category with room for expansion:
 #### 0x60-0x6F - Charging System Errors
 | Code | Error | Description |
 |------|-------|-------------|
-| 0x60 | SOLAR_OVER_VOLTAGE | Solar panel voltage too high |
-| 0x61 | SOLAR_OVER_CURRENT | Solar charging current too high |
+| 0x60 | SOLAR_OVER_VOLTAGE | Solar panel or battery voltage too high |
+| 0x61 | SOLAR_OVER_CURRENT | Solar charging or load current too high |
 | 0x62 | CHARGER_OVER_TEMP | Solar charge controller overheating |
-| 0x63 | CHARGER_FAULT | Solar charge controller fault |
-| 0x64 | CHARGING_TIMEOUT | Charging taking too long |
+| 0x63 | CHARGER_FAULT | Solar charge controller hardware fault |
+| 0x64 | CHARGING_TIMEOUT | Charging taking too long (>24hr bulk phase) |
 | 0x65 | CHARGER_NOT_RESPONDING | Charge controller communication lost |
-| 0x66 | SOLAR_PANEL_FAULT | Solar panel output fault |
-| 0x67-0x6F | Reserved | Future charging system errors |
+| 0x66 | SOLAR_PANEL_FAULT | Solar panel output fault or damage |
+| 0x67 | LOAD_SHORT_CIRCUIT | Load output short circuit detected |
+| 0x68 | CHARGE_MOS_FAULT | Charging MOSFET failure |
+| 0x69 | LOAD_MOS_FAULT | Load MOSFET failure |
+| 0x6A | PV_INPUT_SHORT | Solar panel input short circuit |
+| 0x6B | BATTERY_TYPE_MISMATCH | Battery settings don't match actual battery |
+| 0x6C | CHARGE_REVERSE_CURRENT | Reverse current protection triggered |
+| 0x6D-0x6F | Reserved | Future charging system errors |
 
 #### 0x70-0x7F - Safety System Errors
 | Code | Error | Description |
@@ -213,31 +231,6 @@ Error codes are 8-bit values organized by category with room for expansion:
 - **Error Persistence**: Errors should persist until condition clears
 - **Error Logging**: Log all errors with timestamps for diagnostics
 
-#### Example Error Scenarios
-```c
-// Temperature monitoring
-if (temperature > 85) {
-    current_error = 0x10;  // TEMP_OVER_CRITICAL
-    trigger_shutdown();
-} else if (temperature > 70) {
-    current_error = 0x11;  // TEMP_OVER_WARNING
-    reduce_performance();
-}
-
-// Voltage monitoring  
-if (battery_voltage < 44.0) {
-    current_error = 0x22;  // VOLTAGE_UNDER_CRITICAL
-    trigger_shutdown();
-} else if (battery_voltage < 46.0) {
-    current_error = 0x23;  // VOLTAGE_UNDER_WARNING
-}
-
-// Motor controller communication
-if (!motor_controller_responding()) {
-    current_error = 0x36;  // MOTOR_1_OFFLINE
-}
-```
-
 ## CAN Message Definitions
 
 ### 0x500 - Switch State Message
@@ -266,24 +259,14 @@ if (!motor_controller_responding()) {
 | 4 | Forward | 1 = Selected |
 | 5-7 | Reserved | 0 |
 
+---
 
-### 0x505 - Switch Query Command
-**Source**: Any controller  
-**Purpose**: Request current switch state  
-**Response**: Immediate 0x500 message
+## System Heartbeat Messages (0x600-0x60F)
 
-| Byte | Field | Description |
-|------|-------|-------------|
-| 0 | Signature | 0xA5 (constant) |
-| 1 | Query Type | 0x00 = Switch state request |
-| 2-6 | Reserved | Don't care |
-| 7 | CRC8 | Checksum of bytes 0-6 |
+**Purpose**: System health and presence for each device
+**Transmission**: 1Hz (every 1 second)
 
-### 0x600-0x60F - System Heartbeat Messages
-**Purpose**: System health and presence for each device  
-**Transmission**: Every 5 seconds
-
-#### Heartbeat CAN ID Assignment
+### Heartbeat CAN ID Assignment
 | CAN ID | Device |
 |--------|--------|
 | 0x600 | Wiring Harness Controller |
@@ -291,9 +274,10 @@ if (!motor_controller_responding()) {
 | 0x602 | Motor Controller 2 |
 | 0x603 | Display/Dashboard |
 | 0x604 | BMS (Battery Management System) |
-| 0x605-0x60F | Reserved for future devices |
+| 0x605 | Solar Charge Controller |
+| 0x606-0x60F | Reserved for future devices |
 
-#### Heartbeat Message Format (All devices) - v1.4 Optimized
+### Heartbeat Message Format (All devices) - v1.4 Optimized
 
 | Byte | Field | Description |
 |------|-------|-------------|
@@ -306,7 +290,7 @@ if (!motor_controller_responding()) {
 | 6 | Uptime | Uptime seconds (lower 8 bits, wraps at 256) |
 | 7 | CRC8 | Checksum of bytes 0-6 |
 
-#### Status Codes (Byte 1)
+#### Status Codes (Byte 0)
 | Value | Status | Description |
 |-------|--------|-------------|
 | 0x01 | OK | Normal operation |
@@ -314,12 +298,15 @@ if (!motor_controller_responding()) {
 | 0x02 | WARNING | Warning condition |
 | 0x03 | INIT | System initializing |
 
-### 0x610-0x61F - Kelly Motor Controller Data
-**Source**: Wiring Harness Controller (bridge from UART)  
-**Purpose**: Motor controller telemetry  
+---
+
+## Motor Controller Messages (0x610-0x61F)
+
+**Source**: Wiring Harness Controller (bridge from UART)
+**Purpose**: Motor controller telemetry
 **Transmission**: Event-driven (when UART data received)
 
-#### 0x610 - Motor 1 Basic Telemetry (v1.4 Optimized)
+### 0x610 - Motor 1 Basic Telemetry
 **Transmission**: 10Hz (every 100ms)
 
 | Byte | Field | Description |
@@ -331,7 +318,7 @@ if (!motor_controller_responding()) {
 | 6 | Throttle | Throttle position (0-100%) |
 | 7 | CRC8 | Checksum of bytes 0-6 |
 
-#### 0x611 - Motor 1 Status & Faults (v1.4 Optimized)
+### 0x611 - Motor 1 Status & Faults
 **Transmission**: 1Hz (every 1 second)
 
 | Byte | Field | Description |
@@ -368,22 +355,556 @@ if (!motor_controller_responding()) {
 | 6 | Hall Sensor Fault | Hall sensor malfunction |
 | 7 | General Fault | Unspecified controller fault |
 
-#### 0x612 - Motor 2 Basic Telemetry
-Same format as 0x610 (no signature byte in v1.4)
+### 0x612 - Motor 2 Basic Telemetry
+Same format as 0x610
 
-#### 0x613 - Motor 2 Status & Faults
-Same format as 0x611 (no signature byte in v1.4)
+### 0x613 - Motor 2 Status & Faults
+Same format as 0x611
+
+---
+
+## BMS Messages (0x620-0x62F)
+
+**Source**: Wiring Harness Controller (bridge from BMS UART)
+**Purpose**: Battery Management System telemetry and alarms
+**Transmission**: Various rates based on criticality
+
+### 0x620 - BMS Pack Status (CRITICAL)
+**Transmission**: 10Hz (every 100ms)
+**Priority**: HIGHEST - Real-time pack monitoring
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Pack Voltage | Pack voltage in 0.1V units (uint16_t, little-endian) |
+| 2-3 | Pack Current | Pack current in 0.1A units (int16_t, signed, little-endian) |
+| 4 | State of Charge | SOC 0-100% |
+| 5 | Reserved | 0x00 |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- Pack current is signed: positive = charging, negative = discharging
+- Example: 528 (0x0210) = 52.8V
+- Example: -150 (0xFF6A) = -15.0A (discharging)
+
+### 0x621 - BMS Cell Summary
+**Transmission**: 1Hz (every 1 second)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Max Cell Voltage | Maximum cell voltage in mV (uint16_t, little-endian) |
+| 2-3 | Min Cell Voltage | Minimum cell voltage in mV (uint16_t, little-endian) |
+| 4-5 | Cell Voltage Difference | Difference between max and min cell (uint16_t, little-endian) |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- Voltage in millivolts for high resolution
+- Example: 3650 (0x0E42) = 3.650V
+- Cell difference critical for detecting imbalance
+
+### 0x622 - BMS Temperature Status
+**Transmission**: 1Hz (every 1 second)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Max Temperature | Maximum temp sensor reading (int8_t, °C) |
+| 1 | Min Temperature | Minimum temp sensor reading (int8_t, °C) |
+| 2 | Average Temperature | Average of all temp sensors (int8_t, °C) |
+| 3 | Number of Sensors | Total temperature sensor count (1-16) |
+| 4 | Reserved | 0x00 |
+| 5 | Reserved | 0x00 |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- Temperatures are signed int8_t, no offset applied
+- Range: -128°C to +127°C
+- 0x7F (127) indicates invalid/unavailable sensor
+
+### 0x623 - BMS Power Status
+**Transmission**: 1Hz (every 1 second)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Status Flags | System status bitfield (see below) |
+| 1-2 | Residual Capacity | Remaining capacity in 0.1Ah units (uint16_t, little-endian) |
+| 3 | Number of Cells | Total cell count (1-48) |
+| 4 | Cells Balancing Count | Number of cells currently balancing (0-48) |
+| 5 | Charge/Discharge Cycles | Lifetime cycles (lower 8 bits) |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Status Flags Bitfield (Byte 0)**:
+| Bit | Flag | Description |
+|-----|------|-------------|
+| 0 | Charge MOSFET Enabled | 1 = Charge FET closed |
+| 1 | Discharge MOSFET Enabled | 1 = Discharge FET closed |
+| 2 | Charger Connected | 1 = Charger detected |
+| 3 | Load Connected | 1 = Load detected |
+| 4 | Cell Balance Active | 1 = Balancing in progress |
+| 5-6 | Charge/Discharge Status | 00=Idle, 01=Charging, 10=Discharging, 11=Reserved |
+| 7 | Reserved | 0 |
+
+### 0x624 - BMS Critical Alarms
+**Transmission**: Event-driven (on change) + 1Hz periodic
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Voltage Alarms | Critical voltage faults (see bitfield) |
+| 1 | Current/Power Alarms | Critical current/SOC faults (see bitfield) |
+| 2 | Temperature Alarms | Critical temperature faults (see bitfield) |
+| 3 | System Alarms | Cell/sensor difference alarms (see bitfield) |
+| 4 | MOSFET Failures | MOSFET fault flags (see bitfield) |
+| 5 | Alarm Change Counter | Increments when any alarm changes |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Voltage Alarms Bitfield (Byte 0)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Level 1 Cell Voltage High | 0x50 (BATTERY_OVER_VOLTAGE) |
+| 1 | Level 2 Cell Voltage High | 0x50 (BATTERY_OVER_VOLTAGE) |
+| 2 | Level 1 Cell Voltage Low | 0x51 (BATTERY_UNDER_VOLTAGE) |
+| 3 | Level 2 Cell Voltage Low | 0x51 (BATTERY_UNDER_VOLTAGE) |
+| 4 | Level 1 Pack Voltage High | 0x50 (BATTERY_OVER_VOLTAGE) |
+| 5 | Level 2 Pack Voltage High | 0x50 (BATTERY_OVER_VOLTAGE) |
+| 6 | Level 1 Pack Voltage Low | 0x51 (BATTERY_UNDER_VOLTAGE) |
+| 7 | Level 2 Pack Voltage Low | 0x51 (BATTERY_UNDER_VOLTAGE) |
+
+**Current/Power Alarms Bitfield (Byte 1)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Level 1 Charge Current High | 0x52 (BATTERY_OVER_CURRENT) |
+| 1 | Level 2 Charge Current High | 0x52 (BATTERY_OVER_CURRENT) |
+| 2 | Level 1 Discharge Current High | 0x52 (BATTERY_OVER_CURRENT) |
+| 3 | Level 2 Discharge Current High | 0x52 (BATTERY_OVER_CURRENT) |
+| 4 | Level 1 SOC High | - |
+| 5 | Level 2 SOC High | - |
+| 6 | Level 1 SOC Low | 0x57 (BATTERY_SOC_LOW) |
+| 7 | Level 2 SOC Low | 0x57 (BATTERY_SOC_LOW) |
+
+**Temperature Alarms Bitfield (Byte 2)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Level 1 Charge Temp High | 0x53 (BATTERY_OVER_TEMP) |
+| 1 | Level 2 Charge Temp High | 0x53 (BATTERY_OVER_TEMP) |
+| 2 | Level 1 Charge Temp Low | 0x54 (BATTERY_UNDER_TEMP) |
+| 3 | Level 2 Charge Temp Low | 0x54 (BATTERY_UNDER_TEMP) |
+| 4 | Level 1 Discharge Temp High | 0x53 (BATTERY_OVER_TEMP) |
+| 5 | Level 2 Discharge Temp High | 0x53 (BATTERY_OVER_TEMP) |
+| 6 | Level 1 Discharge Temp Low | 0x54 (BATTERY_UNDER_TEMP) |
+| 7 | Level 2 Discharge Temp Low | 0x54 (BATTERY_UNDER_TEMP) |
+
+**System Alarms Bitfield (Byte 3)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Level 1 Cell Voltage Diff High | 0x56 (CELL_IMBALANCE) |
+| 1 | Level 2 Cell Voltage Diff High | 0x56 (CELL_IMBALANCE) |
+| 2 | Level 1 Temp Sensor Diff High | 0x53 (BATTERY_OVER_TEMP) |
+| 3 | Level 2 Temp Sensor Diff High | 0x53 (BATTERY_OVER_TEMP) |
+| 4-7 | Reserved | - |
+
+**MOSFET Failures Bitfield (Byte 4)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Charge FET Temp High | 0x55 (BMS_FAULT) |
+| 1 | Discharge FET Temp High | 0x55 (BMS_FAULT) |
+| 2 | Charge FET Adhesion (stuck closed) | 0x71 (CONTACTOR_STUCK_CLOSED) |
+| 3 | Discharge FET Adhesion | 0x71 (CONTACTOR_STUCK_CLOSED) |
+| 4 | Charge FET Breaker (failed open) | 0x70 (CONTACTOR_STUCK_OPEN) |
+| 5 | Discharge FET Breaker | 0x70 (CONTACTOR_STUCK_OPEN) |
+| 6-7 | Reserved | - |
+
+### 0x625 - BMS General Alarms
+**Transmission**: 1Hz (every 1 second)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Temp Sensor Failures | Temperature sensor faults (see bitfield) |
+| 1 | Module Failures | BMS hardware module faults (see bitfield) |
+| 2 | Communication Failures | BMS communication errors (see bitfield) |
+| 3 | Protection Failures | Protection circuit faults (see bitfield) |
+| 4 | Reserved | 0x00 |
+| 5 | Reserved | 0x00 |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Temp Sensor Failures Bitfield (Byte 0)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Charge FET Temp Sensor Failure | 0x14 (TEMP_SENSOR_FAULT) |
+| 1 | Discharge FET Temp Sensor Failure | 0x14 (TEMP_SENSOR_FAULT) |
+| 2 | General Temp Sensor Failure | 0x14 (TEMP_SENSOR_FAULT) |
+| 3-7 | Reserved | - |
+
+**Module Failures Bitfield (Byte 1)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | AFE Acquisition Failure | 0x55 (BMS_FAULT) |
+| 1 | Voltage Sensor Failure | 0x27 (VOLTAGE_SENSOR_FAULT) |
+| 2 | EEPROM Failure | 0xF1 (MEMORY_CORRUPTION) |
+| 3 | RTC Failure | 0xF3 (HARDWARE_FAULT) |
+| 4 | Precharge Failure | 0x70 (CONTACTOR_STUCK_OPEN) |
+| 5 | Current Sensor Failure | 0x91 (CURRENT_SENSOR_FAULT) |
+| 6 | Main Voltage Sensor Failure | 0x27 (VOLTAGE_SENSOR_FAULT) |
+| 7 | Reserved | - |
+
+**Communication Failures Bitfield (Byte 2)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Vehicle Comm Failure | 0x47 (DEVICE_NOT_RESPONDING) |
+| 1 | Intranet Comm Failure | 0x47 (DEVICE_NOT_RESPONDING) |
+| 2-7 | Reserved | - |
+
+**Protection Failures Bitfield (Byte 3)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Short Circuit Protection Failure | 0x55 (BMS_FAULT) |
+| 1 | Low Voltage No Charging | 0x51 (BATTERY_UNDER_VOLTAGE) |
+| 2-7 | Reserved | - |
+
+### 0x626-0x629 - BMS Cell Voltage Banks
+**Transmission**: 0.5Hz rotating (each bank transmitted every 2 seconds)
+**Purpose**: Individual cell voltage monitoring
+
+**Note**: With 48 cells max and only 4 CAN IDs, we transmit 2 cells per message.
+Full cell array requires 24 messages (6 cycles through all 4 banks).
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Bank Index | Bank identifier (0-3 for 0x626-0x629) |
+| 1-2 | Cell 1 Voltage | First cell voltage in mV (uint16_t, little-endian) |
+| 3-4 | Cell 2 Voltage | Second cell voltage in mV (uint16_t, little-endian) |
+| 5 | Reserved | 0x00 |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Bank Mapping**:
+- 0x626 (Bank 0): Cells 0-1
+- 0x627 (Bank 1): Cells 2-3
+- 0x628 (Bank 2): Cells 4-5
+- 0x629 (Bank 3): Cells 6-7
+- Repeat for cells 8-15, 16-23, etc.
+
+**Notes**:
+- Bank index byte 0 indicates which pair of cells from the bank
+- Transmit in rotating fashion to cover all cells
+- If cell doesn't exist, voltage = 0x0000
+
+---
+
+## Solar Charge Controller Messages (0x630-0x63F)
+
+**Source**: Wiring Harness Controller (bridge from Solar Modbus RTU)
+**Purpose**: Solar charging system monitoring and alarms
+**Transmission**: Various rates based on criticality
+
+### 0x630 - Solar Power Status (CRITICAL)
+**Transmission**: 10Hz (every 100ms)
+**Priority**: HIGHEST - Real-time charging monitoring
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Battery Voltage | Battery voltage in 0.1V units (uint16_t, little-endian) |
+| 2-3 | Charging Current | Charging current in 0.1A units (uint16_t, little-endian) |
+| 4 | Solar Panel Voltage | Solar voltage in 0.5V units (0-127.5V range) |
+| 5 | Charging Power | Charging power in 10W units (0-2550W range) |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- Battery voltage: Example 528 (0x0210) = 52.8V
+- Charging current: Example 85 (0x0055) = 8.5A
+- Solar voltage: Reduced precision to fit in 1 byte (0.5V resolution)
+- Charging power: Example 45 = 450W
+
+**Modbus Register Mapping**:
+- Bytes 0-1: Register 0x0101 (Battery Voltage, 0.1V)
+- Bytes 2-3: Register 0x0102 (Charging Current, 0.01A) - rescaled to 0.1A
+- Byte 4: Register 0x0107 (Solar Panel Voltage, 0.1V) - rescaled to 0.5V
+- Byte 5: Register 0x0109 (Charging Power, W) - rescaled to 10W units
+
+### 0x631 - Solar Charging Status
+**Transmission**: 5Hz (every 200ms)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Battery SOC | State of charge 0-100% |
+| 1 | Status Flags | Charging status bitfield (see below) |
+| 2 | Charging Mode | 0x00=Off, 0x01=Bulk, 0x02=Absorption, 0x03=Float, 0x04=Equalization |
+| 3 | Load Status | 0x00=Off, 0x01=On, 0x02=Fault |
+| 4 | Street Light Status | 0x00=Off, 0x01=On, 0x02=Auto |
+| 5 | Brightness Level | LED brightness 0-100% (if applicable) |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Status Flags Bitfield (Byte 1)**:
+| Bit | Meaning | Description |
+|-----|---------|-------------|
+| 0 | Charging Active | 1=Charging, 0=Not charging |
+| 1 | Load Connected | 1=Load on, 0=Load off |
+| 2 | Night Mode | 1=Night detected, 0=Day |
+| 3 | Battery Full | 1=Battery 100%, 0=Not full |
+| 4 | Over Temp Protection | 1=Temp limiting active |
+| 5 | Manual Control Mode | 1=Manual, 0=Auto |
+| 6-7 | Reserved | 0 |
+
+**Charging Mode Details**:
+- 0x00: Off - No charging, standby
+- 0x01: Bulk - Constant current charging
+- 0x02: Absorption - Constant voltage, tapering current
+- 0x03: Float - Maintenance charging
+- 0x04: Equalization - High voltage cell balancing (if supported)
+
+**Modbus Register Mapping**:
+- Byte 0: Register 0x0100 (Battery SOC %)
+- Bytes 1-5: Derived from register 0x0120 (complex status bitfield)
+
+### 0x632 - Solar Temperature Status
+**Transmission**: 1Hz (every 1 second)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Controller Temperature | Signed temperature in °C (int8_t, -128 to +127) |
+| 1 | Battery Temperature | Signed temperature in °C (0x7F=invalid) |
+| 2 | Max Temperature Today | Maximum recorded temp today (int8_t, °C) |
+| 3 | Thermal Derating | 0-100%, 0=no derating, 100=full derating |
+| 4 | Reserved | 0x00 |
+| 5 | Reserved | 0x00 |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- Temperatures are signed int8_t, no offset applied
+- 0x7F (127) indicates invalid/unavailable sensor
+- Thermal derating: 0% = full power, 100% = severe limiting
+
+**Modbus Register Mapping**:
+- Byte 0: Register 0x0103 (Controller/Battery Temperature, signed °C)
+- Bytes 2-3: Derived from historical tracking
+
+### 0x633 - Solar Load Status
+**Transmission**: 1Hz (every 1 second)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Load Voltage | Load terminal voltage in 0.1V units (uint16_t, little-endian) |
+| 2 | Load Current | Load current in 0.1A units (0-25.5A) |
+| 3-4 | Load Power | Load power in watts (uint16_t, little-endian, 0-65535W) |
+| 5 | Load Control | 0x00=Off, 0x01=On, 0x02=Auto, 0xFF=Manual |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Load Control Modes**:
+- 0x00: Load manually disabled
+- 0x01: Load manually enabled
+- 0x02: Automatic control (timer, light sensor, SOC-based)
+- 0xFF: Manual override active
+
+**Modbus Register Mapping**:
+- Bytes 0-1: Register 0x0104 (Load Voltage, 0.1V)
+- Byte 2: Register 0x0105 (Load Current, 0.01A) - rescaled to 0.1A, clamped to 0-255
+- Bytes 3-4: Register 0x0106 (Load Power, W)
+- Byte 5: Register 0x010A (Load ON/OFF command state)
+
+### 0x634 - Solar Critical Alarms
+**Transmission**: Event-driven (on change) + 1Hz periodic
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Voltage Alarms | Critical voltage faults (see bitfield) |
+| 1 | Current Alarms | Critical current faults (see bitfield) |
+| 2 | Temperature Alarms | Critical temperature faults (see bitfield) |
+| 3 | Controller Alarms | Controller hardware faults (see bitfield) |
+| 4 | Battery Alarms | Battery condition alarms (see bitfield) |
+| 5 | Alarm Change Counter | Increments when any alarm changes |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Voltage Alarms Bitfield (Byte 0)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Battery Over Voltage | 0x60 (SOLAR_OVER_VOLTAGE) |
+| 1 | Battery Under Voltage | 0x51 (BATTERY_UNDER_VOLTAGE) |
+| 2 | Solar Panel Over Voltage | 0x60 (SOLAR_OVER_VOLTAGE) |
+| 3 | Load Over Voltage | 0x60 (SOLAR_OVER_VOLTAGE) |
+| 4 | Battery Voltage Abnormal | 0x51 (BATTERY_UNDER_VOLTAGE) |
+| 5-7 | Reserved | - |
+
+**Current Alarms Bitfield (Byte 1)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Charging Over Current | 0x61 (SOLAR_OVER_CURRENT) |
+| 1 | Load Over Current | 0x61 (SOLAR_OVER_CURRENT) |
+| 2 | Load Short Circuit | 0x67 (LOAD_SHORT_CIRCUIT) |
+| 3 | Reverse Current | 0x6C (CHARGE_REVERSE_CURRENT) |
+| 4 | Anti-Reverse Protection | 0x63 (CHARGER_FAULT) |
+| 5-7 | Reserved | - |
+
+**Temperature Alarms Bitfield (Byte 2)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Controller Over Temperature | 0x62 (CHARGER_OVER_TEMP) |
+| 1 | Battery Over Temperature | 0x53 (BATTERY_OVER_TEMP) |
+| 2 | Battery Under Temperature | 0x54 (BATTERY_UNDER_TEMP) |
+| 3 | Ambient Over Temperature | 0x62 (CHARGER_OVER_TEMP) |
+| 4 | Sensor Fault | 0x96 (SENSOR_CALIBRATION_ERROR) |
+| 5-7 | Reserved | - |
+
+**Controller Alarms Bitfield (Byte 3)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | MOSFET Short Circuit | 0x63 (CHARGER_FAULT) |
+| 1 | Charging Circuit Fault | 0x63 (CHARGER_FAULT) |
+| 2 | Load Circuit Fault | 0x63 (CHARGER_FAULT) |
+| 3 | PV Input Short Circuit | 0x6A (PV_INPUT_SHORT) |
+| 4 | Charge MOS Break | 0x68 (CHARGE_MOS_FAULT) |
+| 5 | Load MOS Break | 0x69 (LOAD_MOS_FAULT) |
+| 6 | Controller Fault | 0x63 (CHARGER_FAULT) |
+| 7 | System Fault | 0x63 (CHARGER_FAULT) |
+
+**Battery Alarms Bitfield (Byte 4)**:
+| Bit | Alarm | Mapped Error Code |
+|-----|-------|-------------------|
+| 0 | Battery Empty | 0x57 (BATTERY_SOC_LOW) |
+| 1 | Battery Over Discharge | 0x52 (BATTERY_OVER_CURRENT) |
+| 2 | Battery Open Circuit | 0x55 (BMS_FAULT) |
+| 3 | Battery Type Mismatch | 0x6B (BATTERY_TYPE_MISMATCH) |
+| 4-7 | Reserved | - |
+
+**Modbus Register Mapping**:
+- Bytes 0-4: Derived from registers 0x0121-0x0122 (32-bit fault register)
+- Byte 5: Maintained by bridge, increments on alarm state change
+
+### 0x635 - Solar General Alarms
+**Transmission**: 1Hz (every 1 second)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | System Warnings | General system warnings (see bitfield) |
+| 1 | Operation Warnings | Operational condition warnings (see bitfield) |
+| 2 | Configuration Status | Configuration and settings status (see bitfield) |
+| 3 | Reserved | 0x00 |
+| 4 | Reserved | 0x00 |
+| 5 | Reserved | 0x00 |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**System Warnings Bitfield (Byte 0)**:
+| Bit | Warning | Description |
+|-----|---------|-------------|
+| 0 | Low Solar Power | Solar input below minimum charge threshold |
+| 1 | Dust/Shading Warning | Solar panel output reduced (derived) |
+| 2 | Night Mode | No solar input, night detected |
+| 3 | Maintenance Required | Service interval reached |
+| 4 | Equalization Overdue | Battery equalization recommended |
+| 5-7 | Reserved | - |
+
+**Operation Warnings Bitfield (Byte 1)**:
+| Bit | Warning | Description |
+|-----|---------|-------------|
+| 0 | Thermal Derating Active | Power limited by temperature |
+| 1 | Voltage Limiting Active | Charging limited by voltage |
+| 2 | Current Limiting Active | Charging limited by current |
+| 3 | Load Disabled by Voltage | Load cutoff due to low voltage |
+| 4 | Load Disabled by Timeout | Load timer expired |
+| 5-7 | Reserved | - |
+
+**Configuration Status Bitfield (Byte 2)**:
+| Bit | Status | Description |
+|-----|--------|-------------|
+| 0 | Default Settings Active | No custom configuration loaded |
+| 1 | Custom Battery Profile | Custom battery parameters active |
+| 2 | Street Light Mode Enabled | Automated lighting control active |
+| 3 | Load Timer Active | Load output timer running |
+| 4-7 | Reserved | - |
+
+### 0x636 - Solar Daily Statistics
+**Transmission**: 0.1Hz (every 10 seconds)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Energy Generated | Daily energy generated in 0.1kWh units (uint16_t, little-endian) |
+| 2-3 | Energy Consumed | Daily energy consumed in 0.1kWh units (uint16_t, little-endian) |
+| 4 | Ah Charged | Amp-hours charged today (0-255Ah) |
+| 5 | Ah Discharged | Amp-hours discharged today (0-255Ah) |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- Energy values: Example 145 (0x0091) = 14.5kWh
+- Resets at midnight or can be manually cleared
+- Useful for daily energy budget tracking
+
+**Modbus Register Mapping**:
+- Bytes 0-1: Derived from register 0x011A (Power Generation Today, kWh) - rescaled to 0.1kWh
+- Bytes 2-3: Derived from register 0x011B (Power Consumption Today, kWh) - rescaled to 0.1kWh
+- Byte 4: Register 0x0113 (Charge Ah Today)
+- Byte 5: Register 0x0115 (Discharge Ah Today)
+
+### 0x637 - Solar Historical Peak Values
+**Transmission**: 0.1Hz (every 10 seconds)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Max Charge Power | Maximum charging power today in 10W units (uint16_t, little-endian) |
+| 2 | Max Charge Current | Maximum charge current in 0.5A units (0-127.5A) |
+| 3 | Max Battery Voltage | Maximum battery voltage in 0.1V units, offset by 40V (40.0-65.5V) |
+| 4 | Min Battery Voltage | Minimum battery voltage in 0.1V units, offset by 40V (40.0-65.5V) |
+| 5 | Total Running Days | Days since installation (lower 8 bits, wraps at 256) |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Voltage Encoding**:
+- Offset by 40V base to fit in 1 byte
+- Example: Battery at 52.8V → encode as (52.8-40.0)/0.1 = 128
+- Range: 40.0V to 65.5V (typical LiFePO4 48V pack)
+
+**Modbus Register Mapping**:
+- Bytes 0-1: Register 0x0112 (Max Charge Power, W) - rescaled to 10W units
+- Byte 2: Register 0x0110 (Max Charge Current, 0.01A) - rescaled to 0.5A
+- Byte 3: Register 0x010B (Max Battery Voltage, 0.1V) - offset by 40V
+- Byte 4: Register 0x010C (Min Battery Voltage, 0.1V) - offset by 40V
+- Byte 5: Register 0x011C (Total Running Days, lower 8 bits)
+
+---
+
+## Reserved Message IDs
+
+### Currently Allocated
+- **0x500-0x50F**: Switch states and vehicle control (1 message active)
+- **0x600-0x60F**: System heartbeats (6 messages active: 0x600-0x605)
+- **0x610-0x61F**: Motor controller data (4 messages active: 0x610-0x613)
+- **0x620-0x62F**: BMS data (10 messages active: 0x620-0x629)
+- **0x630-0x63F**: Solar charger data (8 messages active: 0x630-0x637)
+
+### Reserved for Future Use
+- **0x501-0x504**: Additional switch/vehicle control data
+- **0x505-0x50F**: Configuration/calibration commands
+- **0x606-0x60F**: Future device heartbeats
+- **0x614-0x61F**: Additional motor controllers
+- **0x638-0x63F**: Solar charger expansion
+- **0x640-0x6FF**: Future device types
+- **0x700-0x7EF**: Diagnostic and test modes
+- **0x7F0-0x7FF**: Network management and broadcast queries
+
+---
 
 ## Error Handling
 
 ### Missing Messages
-- **Switch states**: If no 0x500 received for >200ms, assume communication failure
-- **Heartbeat**: If no heartbeat from specific device for >10s, assume that device offline
+- **Switch states (0x500)**: If no message received for >200ms, assume communication failure
+- **Heartbeat messages**: If no heartbeat from device for >5s, assume device offline
   - 0x600: Wiring harness offline
   - 0x601: Motor controller 1 offline
   - 0x602: Motor controller 2 offline
-  - etc.
-- **Motor data**: If no 0x610-0x613 for >1s, assume motor controller data link failure
+  - 0x603: Display/dashboard offline
+  - 0x604: BMS offline
+  - 0x605: Solar controller offline
+- **Motor data (0x610-0x613)**: If no message for >1s, assume motor data link failure
+- **BMS critical data (0x620)**: If no message for >200ms, assume BMS communication failure
+- **Solar critical data (0x630)**: If no message for >200ms, assume solar communication failure
 
 ### CRC Failures
 - Increment error counter in next heartbeat message
@@ -391,121 +912,67 @@ Same format as 0x611 (no signature byte in v1.4)
 - Discard message (do not process data)
 
 ### Invalid Data
-- Check signature bytes for message validation
-- Verify data ranges (e.g., voltage, temperature)
+- Verify data ranges (e.g., voltage, temperature, SOC)
 - Use previous known-good values if corruption detected
+- Set appropriate error code in heartbeat
+
+---
 
 ## Message Priorities
 
 For CAN arbitration (lower ID = higher priority):
 
 1. **0x500** - Switch States (highest priority - safety critical)
-2. **0x505** - Switch Query
-3. **0x600-0x60F** - Heartbeats & Query Responses (device health monitoring)
-4. **0x610-0x61F** - Motor Data
-5. **0x7F0** - Broadcast Queries (lowest priority - diagnostic)
+2. **0x600-0x60F** - Heartbeats (device health monitoring)
+3. **0x610-0x61F** - Motor Data (vehicle operation)
+4. **0x620** - BMS Pack Status (critical battery monitoring)
+5. **0x621-0x629** - BMS Details (battery health)
+6. **0x630** - Solar Power Status (critical charging monitoring)
+7. **0x631-0x637** - Solar Details (charging health)
+8. **0x7F0-0x7FF** - Diagnostic queries (lowest priority)
+
+---
 
 ## Implementation Notes
 
-### Broadcast Query Collision Avoidance
-- **Random delays**: Each device must implement random response delays (0-75ms)
-- **Algorithm**: `delay = (device_id * 13 + query_type * 7 + current_time) % 75`
-- **Purpose**: Prevents simultaneous responses that corrupt CAN bus traffic
-- **Implementation**: Use HAL_Delay() or timer-based scheduling
+### Temperature Monitoring
+- Offset by +40°C to handle negative temperatures (motor controllers only)
+- BMS and solar use signed int8_t with no offset
+- Range: -128°C to +127°C (signed) or -40°C to +215°C (with offset)
+- Resolution: 1°C steps
+- Invalid sensor: 0x7F (127) for signed types
 
-### Device-Specific Features
-- **Temperature**: Included only in heartbeat messages for devices with sensors
-- **Overheating**: Should trigger error conditions reported in error queries
-- **Device identification**: Use device-specific query messages (not broadcast)
-- **Configuration**: Device-specific implementation (outside broadcast system)
+### Voltage Measurements
+- Multiple voltage sources for cross-validation:
+  - BMS Pack Voltage (0x620): Authoritative for battery state
+  - Solar Battery Voltage (0x630): Charging perspective
+  - Motor Controller Battery Voltage (0x611): Load perspective
+- Expected difference < 0.5V due to wiring resistance
+- If difference > 1.0V: Voltage sensor fault or wiring issue
 
-### Switch State Reporting
-- Send immediately on any switch change (no debouncing delay)
-- Maximum interval: 100ms (even if no changes)
-- Include debounce status to indicate signal stability
+### Current Measurements
+- Signed values: positive = charging, negative = discharging
+- BMS Pack Current (0x620): Authoritative for battery state
+- Solar Charging Current (0x630): Unsigned, charging only
+- Motor Current (0x610): Load current, unsigned
+
+### State of Charge (SOC)
+- BMS SOC (0x620): Coulomb counting, authoritative
+- Solar SOC (0x631): Voltage-based estimation
+- Use BMS SOC for vehicle decisions
+- Solar SOC useful for quick estimation and validation
 
 ### Sequence Numbers
 - Use rolling counters to detect missed messages
 - Increment on each transmission
 - Wrap at 255 → 0
 
+### Alarm Change Counters
+- Increment when alarm states change
+- Enables receivers to detect new alarms without comparing all bits
+- Used in BMS Critical Alarms (0x624) and Solar Critical Alarms (0x634)
 
-### Temperature Monitoring
-- Offset by +40°C to handle negative temperatures
-- Range: -40°C to +215°C (0x00 to 0xFF)
-- Resolution: 1°C steps
-
-## Future Extensions
-
-### 0x7F0 - Network Broadcast Query
-**Source**: Any controller  
-**Purpose**: Network-wide device interrogation  
-**Response**: Device-specific response with random delay (0-75ms)
-
-| Byte | Field | Description |
-|------|-------|-------------|
-| 0 | Query Type | See query type table below |
-| 1-6 | Reserved | 0x00 |
-| 7 | CRC8 | Checksum of bytes 0-6 |
-
-#### Query Types (Byte 0)
-| Value | Query Type | Description |
-|-------|------------|-------------|
-| 0x01 | Status | Request system status and basic health |
-| 0x03 | Errors | Request error counters and diagnostics |
-
-### 0x601-0x60F - Broadcast Query Responses
-**Source**: Individual devices  
-**Purpose**: Response to 0x7F0 broadcast queries  
-**Timing**: Random delay (0-75ms) to prevent bus collisions
-
-#### Device Response ID Assignment
-| CAN ID | Device |
-|--------|--------|
-| 0x601 | Wiring Harness Controller |
-| 0x602 | Motor Controller 1 |
-| 0x603 | Motor Controller 2 |
-| 0x604 | Display/Dashboard |
-| 0x605 | BMS (Battery Management System) |
-| 0x606-0x60F | Future devices |
-
-#### 0x601 - Status Response (Query Type 0x01)
-| Byte | Field | Description |
-|------|-------|-------------|
-| 0 | Response Type | 0x01 (Status response) |
-| 1 | Device ID | 0x01 (Wiring harness) |
-| 2 | System Status | Same codes as heartbeat |
-| 3 | Error Count | Current error count |
-| 4 | Reserved | 0x00 |
-| 5 | Reserved | 0x00 |
-| 6 | Reserved | 0x00 |
-| 7 | CRC8 | Checksum of bytes 0-6 |
-
-#### 0x601 - Error Response (Query Type 0x03)
-| Byte | Field | Description |
-|------|-------|-------------|
-| 0 | Response Type | 0x03 (Error response) |
-| 1 | Device ID | 0x01 (Wiring harness) |
-| 2 | Bus Errors | CAN bus error count |
-| 3 | TX Timeouts | Transmission timeout count |
-| 4 | Failed Messages | Failed message count |
-| 5 | Reserved | 0x00 |
-| 6 | Reserved | 0x00 |
-| 7 | CRC8 | Checksum of bytes 0-6 |
-
-### Reserved Message IDs
-- 0x501-0x504: Reserved for additional switch data
-- 0x506-0x50F: Reserved for configuration/calibration
-- 0x620-0x62F: Reserved for additional motor controllers
-- 0x700-0x7EF: Reserved for diagnostic and test modes
-- 0x7F1-0x7FF: Reserved for network management
-
-### Query Commands
-- 0x505 byte 1 values:
-  - 0x00: Switch state query (implemented)
-  - 0x01: System status query (future)
-  - 0x02: Motor controller query (future)
-  - 0x03: Configuration query (future)
+---
 
 ## Testing & Validation
 
@@ -513,73 +980,107 @@ For CAN arbitration (lower ID = higher priority):
 ```bash
 # Expected message rates on CAN bus:
 # 0x500: 1-10 Hz (depending on switch activity)
-# 0x600: 0.2 Hz (every 5 seconds)
-# 0x610-0x613: 10-50 Hz (depending on motor controller data rate)
-# 0x7F0: On-demand (query requests)
-# 0x601-0x60F: On-demand (query responses with 0-75ms delay)
-```
-
-### Broadcast Query Testing
-```bash
-# Query system status:
-TX: 0x7F0 01 00 00 00 00 00 00
-RX: 0x601 01 01 01 00 00 00 00 [CRC8]  # Status OK, no errors
-
-# Query error details:
-TX: 0x7F0 03 00 00 00 00 00 00
-RX: 0x601 03 01 00 00 00 00 00 [CRC8]  # No bus errors, timeouts, or failures
+# 0x600-0x605: 1 Hz (heartbeats)
+# 0x610-0x613: 10 Hz (motor basic), 1 Hz (motor status)
+# 0x620: 10 Hz (BMS pack status - CRITICAL)
+# 0x621-0x625: 1 Hz (BMS details and alarms)
+# 0x626-0x629: 0.5 Hz rotating (BMS cell voltages)
+# 0x630: 10 Hz (solar power status - CRITICAL)
+# 0x631: 5 Hz (solar charging status)
+# 0x632-0x635: 1 Hz (solar details and alarms)
+# 0x636-0x637: 0.1 Hz (solar historical data)
 ```
 
 ### CRC Validation
 All implementations must pass CRC test vectors:
 ```c
 // Test vector 1: Switch message (Forward + Foot pressed)
-uint8_t test1[] = {0x5A, 0x18, 0x42, 0x00, 0x00, 0x00, 0x00};
-assert(crc8(test1, 7) == 0xXX);  // Expected CRC
+uint8_t test1[] = {0x18, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00};
+assert(crc8(test1, 7) == expected_crc);
 
-// Test vector 2: Heartbeat message  
-uint8_t test2[] = {0xAA, 0x01, 0x00, 0x05, 0x50, 0x0A, 0x00};
-assert(crc8(test2, 7) == 0xXX);  // Expected CRC
+// Test vector 2: Heartbeat message
+uint8_t test2[] = {0x01, 0x00, 0x00, 0x01, 0x50, 0x0A, 0x00};
+assert(crc8(test2, 7) == expected_crc);
+```
+
+### Cross-Validation Testing
+```c
+// BMS vs Solar voltage difference check
+float voltage_diff = abs(bms_pack_voltage - solar_battery_voltage);
+if (voltage_diff > 1.0) {
+    // Sensor fault or wiring issue
+    trigger_error(0x27); // VOLTAGE_SENSOR_FAULT
+}
+
+// BMS vs Solar SOC validation
+if (abs(bms_soc - solar_soc) > 10) {
+    // Potential calibration issue, BMS is authoritative
+    log_warning("SOC mismatch: BMS=%d%%, Solar=%d%%", bms_soc, solar_soc);
+}
 ```
 
 ---
-**Document Control**
-Created: 2025-01-22
-Modified: 2025-10-27 (v1.4 - Protocol optimization)
-Author: ril3y
-Review: Complete
 
-**Changelog v1.4 (BREAKING CHANGE):**
-- **REMOVED signature byte from all messages** - gained 16.7% payload capacity
-- Message type now identified **solely by CAN ID** (industry best practice)
-- Added protocol version byte to heartbeat (byte 3 = 0x01)
-- Added current error code to heartbeat (byte 2)
-- Added uptime tracking to heartbeat (byte 6)
-- Motor basic: Added controller temperature (byte 5)
-- Motor status: Properly defined status/fault flags (bytes 4-5)
-- Switch state: Added state change counter (byte 3)
-- Switch transmission: Event-driven + 1Hz keepalive (was 10Hz periodic)
-- Updated all message formats to 7-byte payload + CRC8
-- Protocol evaluated by CAN experts: 90% optimal (was 85%)
-- **All devices must update simultaneously** - v1.3 and v1.4 are incompatible
+## Document Control
 
-**Changelog v1.3:**
+**Created**: 2025-01-22
+**Modified**: 2025-10-28 (v1.4 - Consolidated protocol with BMS and Solar)
+**Author**: ril3y
+**Review**: Complete
+
+---
+
+## Changelog
+
+### v1.4 (2025-10-28) - CONSOLIDATED PROTOCOL
+- **CONSOLIDATED ALL PROTOCOL DOCUMENTATION** into single specification
+- **Added complete BMS message definitions** (0x620-0x629):
+  - 0x620: BMS Pack Status (10Hz CRITICAL)
+  - 0x621: BMS Cell Summary (1Hz)
+  - 0x622: BMS Temperature Status (1Hz)
+  - 0x623: BMS Power Status (1Hz)
+  - 0x624: BMS Critical Alarms (event-driven + 1Hz)
+  - 0x625: BMS General Alarms (1Hz)
+  - 0x626-0x629: BMS Cell Voltage Banks (0.5Hz rotating)
+- **Added complete Solar message definitions** (0x630-0x637):
+  - 0x630: Solar Power Status (10Hz CRITICAL)
+  - 0x631: Solar Charging Status (5Hz)
+  - 0x632: Solar Temperature (1Hz)
+  - 0x633: Solar Load Status (1Hz)
+  - 0x634: Solar Critical Alarms (event-driven + 1Hz)
+  - 0x635: Solar General Alarms (1Hz)
+  - 0x636: Solar Daily Statistics (0.1Hz)
+  - 0x637: Solar Historical Peak Values (0.1Hz)
+- **Removed signature bytes from ALL messages** (v1.4 format)
+- **Added comprehensive message summary table** showing all 29 CAN messages
+- **Added expanded charging system error codes** (0x60-0x6F)
+- **Added Modbus register mappings** for all solar messages
+- **Added cross-validation guidelines** for BMS/Solar coordination
+- **Added alarm change counter documentation** for event-driven messages
+- **Total CAN messages defined**: 29 (1 switch, 6 heartbeats, 4 motor, 10 BMS, 8 solar)
+- **Total system CAN load**: ~11,400 bps (2.3% of 500kbps bus)
+
+### v1.3 (Previous)
 - Added comprehensive error code system with 8-bit structured codes
 - Defined error categories: Temperature, Voltage, Motor, Communication, Battery, Charging, Safety, UI, Sensors
 - Golf cart specific error codes: Solar charger, BMS, LiFePO4, 12V reducer, contactor, blinkers
 - Added error reporting guidelines and usage examples
 - Reserved ranges for future expansion (144 codes defined, 112 reserved)
 
-**Changelog v1.2:**
+### v1.2 (Previous)
 - Simplified broadcast system to status (0x01) and errors (0x03) only
 - Removed temperature query (0x02) - not all devices have sensors
 - Removed identify query (0x04) - use device-specific messages
 - Updated response formats to remove temperature fields
 - Added device-specific feature guidelines
 
-**Changelog v1.1:**
+### v1.1 (Previous)
 - Added 0x7F0 Network Broadcast Query system
 - Added 0x601-0x60F Query Response messages
 - Corrected heartbeat format (removed CAN RX count, marked byte 3 as reserved)
 - Added collision avoidance algorithm documentation
 - Updated message priorities and testing examples
+
+---
+
+**End of Document**
