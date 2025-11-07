@@ -1,7 +1,7 @@
 # Golf Cart CAN Protocol Specification
 
-**Version**: 1.4 (Optimized)
-**Date**: 2025-10-28
+**Version**: 1.6 (Battery Monitor / Coulomb Counter)
+**Date**: 2025-10-29
 **Application**: Golf Cart Vehicle Control Network
 
 ## Overview
@@ -49,12 +49,14 @@ uint8_t crc8(const uint8_t *data, size_t len) {
 | CAN ID Range | Purpose | Message Count | Rate Range | Priority |
 |--------------|---------|---------------|------------|----------|
 | 0x500-0x50F | Switch States | 1 | Event + 1Hz | Critical |
-| 0x600-0x60F | System Heartbeats | 6 (0x600-0x605) | 1Hz | High |
+| 0x600-0x60F | System Heartbeats | 8 (0x600-0x607) | 1Hz | High |
 | 0x610-0x61F | Motor Controllers | 4 (0x610-0x613) | 1-10Hz | High |
 | 0x620-0x62F | BMS Data | 10 (0x620-0x629) | 0.5-10Hz | High |
 | 0x630-0x63F | Solar Charger | 8 (0x630-0x637) | 0.1-10Hz | Medium |
+| 0x640-0x64F | GPS/Time Sync | 10 (0x640-0x649) | 0.1-1Hz | High |
+| 0x650-0x65F | Battery Monitor | 6 (0x650-0x655) | 0.1-10Hz | Critical |
 
-**Total System CAN Load**: ~11,400 bps = 2.3% of 500kbps bus capacity
+**Total System CAN Load**: ~12,607 bps = 2.52% of 500kbps bus capacity
 
 ## System Error Codes
 
@@ -204,6 +206,23 @@ Error codes are 8-bit values organized by category with room for expansion:
 | 0x96 | SENSOR_CALIBRATION_ERROR | Sensor calibration invalid |
 | 0x97-0x9F | Reserved | Future sensor errors |
 
+#### 0xA0-0xAF - Time Synchronization & GPS Errors
+| Code | Error | Description |
+|------|-------|-------------|
+| 0xA0 | TIME_NEVER_SET | System time has never been initialized |
+| 0xA1 | GPS_NO_FIX | GPS module present but no valid fix |
+| 0xA2 | GPS_NOT_RESPONDING | GPS module communication lost |
+| 0xA3 | RTC_DRIFT_WARNING | RTC drift exceeded acceptable threshold (>±10 PPM) |
+| 0xA4 | RTC_BATTERY_LOW | RTC backup battery low voltage |
+| 0xA5 | RTC_OSCILLATOR_FAULT | RTC crystal oscillator failure |
+| 0xA6 | TIME_SYNC_FAILED | Failed to synchronize time from GPS |
+| 0xA7 | TIME_JUMP_DETECTED | Unexpected large time jump detected (>10s) |
+| 0xA8 | GPS_ANTENNA_FAULT | GPS antenna disconnected or shorted |
+| 0xA9 | GPS_POOR_SIGNAL | GPS signal quality degraded (high DOP) |
+| 0xAA | GPS_DATA_CORRUPT | GPS NMEA data CRC/format error |
+| 0xAB | LOCATION_INVALID | GPS coordinates out of valid range |
+| 0xAC-0xAF | Reserved | Future time/GPS errors |
+
 #### 0xF0-0xFF - General System Errors
 | Code | Error | Description |
 |------|-------|-------------|
@@ -275,7 +294,9 @@ Error codes are 8-bit values organized by category with room for expansion:
 | 0x603 | Display/Dashboard |
 | 0x604 | BMS (Battery Management System) |
 | 0x605 | Solar Charge Controller |
-| 0x606-0x60F | Reserved for future devices |
+| 0x606 | GPS Module |
+| 0x607 | Battery Monitor (Coulomb Counter) |
+| 0x608-0x60F | Reserved for future devices |
 
 ### Heartbeat Message Format (All devices) - v1.4 Optimized
 
@@ -297,6 +318,17 @@ Error codes are 8-bit values organized by category with room for expansion:
 | 0x00 | ERROR | System error detected |
 | 0x02 | WARNING | Warning condition |
 | 0x03 | INIT | System initializing |
+
+#### Device-Specific Fields (Byte 5)
+
+**Battery Monitor (0x607)**:
+| Bit | Field | Description |
+|-----|-------|-------------|
+| 0 | Shunt Calibrated | 1=Calibrated, 0=Needs calibration |
+| 1 | SOC Valid | 1=SOC trustworthy, 0=Needs resync |
+| 2 | FRAM Operational | 1=FRAM working, 0=Fault |
+| 3 | RTC Synced | 1=Time valid, 0=Time unknown |
+| 4-7 | Reserved | 0 |
 
 ---
 
@@ -870,22 +902,774 @@ Full cell array requires 24 messages (6 cycles through all 4 banks).
 
 ---
 
+## Time Synchronization & GPS Messages (0x640-0x64F)
+
+**Purpose**: Network-wide time synchronization and GPS navigation data
+**Architecture**: Battery Monitor recommended as Time Authority (RTC + FRAM)
+**Transmission**: Various rates based on criticality (0.1-1Hz)
+
+### Message Overview
+
+| CAN ID | Message | Rate | Source | Priority |
+|--------|---------|------|--------|----------|
+| 0x640 | Network Time Broadcast | 1Hz | Time Authority (Battery Monitor) | Critical |
+| 0x641 | GPS Time Update | 1Hz when locked | GPS Module | High |
+| 0x642 | Time Set Command | On-demand | Any node | Low |
+| 0x643 | Time Sync Status | 1Hz | Time Authority | Medium |
+| 0x644 | Time Query Request | On-demand | Any node | Low |
+| 0x645 | GPS Position (Lat/Lon) | 1Hz when locked | GPS Module | High |
+| 0x646 | GPS Velocity & Course | 1Hz when locked | GPS Module | Medium |
+| 0x647 | GPS Altitude & Accuracy | 1Hz when locked | GPS Module | Medium |
+| 0x648 | GPS Satellite Status | 0.2Hz | GPS Module | Low |
+| 0x649 | GPS Trip Statistics | 0.1Hz | GPS Module | Low |
+| 0x64A-0x64F | Reserved | - | - | - |
+
+---
+
+### 0x640 - Network Time Broadcast (CANONICAL TIME)
+**Source**: Time Authority (Battery Monitor recommended)
+**Transmission**: 1Hz (every 1 second)
+**Purpose**: Canonical time source for entire network
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-3 | UNIX Timestamp | Seconds since 1970-01-01 00:00:00 UTC (uint32_t, little-endian) |
+| 4 | Subsecond | Milliseconds ÷ 4 (0-250 range covers 0-1000ms in 4ms steps) |
+| 5 | Status Flags | Time synchronization state (see bitfield) |
+| 6 | Sequence Counter | Rolling counter 0-255 (wraps) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Status Flags Bitfield (Byte 5)**:
+| Bit | Flag | Description |
+|-----|------|-------------|
+| 0 | GPS_SYNCED | 1=Currently GPS-locked, 0=RTC free-running |
+| 1 | TIME_VALID | 1=Time has been set at least once, 0=Never synced |
+| 2 | GPS_AVAILABLE | 1=GPS module present and responding |
+| 3 | DRIFT_WARNING | 1=RTC drift detected, resync recommended |
+| 4-7 | Reserved | 0 |
+
+**Notes**:
+- All nodes latch this as canonical time - single source of truth
+- UNIX timestamp range: 1970-2106 (136 years)
+- Subsecond resolution: 4ms (milliseconds = value × 4)
+- If TIME_VALID=0, time should not be used for absolute timestamping
+
+---
+
+### 0x641 - GPS Time Update
+**Source**: GPS Module
+**Transmission**: 1Hz when GPS lock acquired, stops when lock lost
+**Purpose**: Provide precise UTC time to Time Authority for disciplining
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-3 | UNIX Timestamp | Seconds since epoch (uint32_t, little-endian) |
+| 4 | Subsecond | Milliseconds ÷ 4 (0-250 = 0-1000ms) |
+| 5 | GPS Status | Fix quality and validity flags (see bitfield) |
+| 6 | Satellite Count | Number of satellites tracked (0-32) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**GPS Status Bitfield (Byte 5)**:
+| Bit | Flag | Description |
+|-----|------|-------------|
+| 0-1 | Fix Type | 00=No fix, 01=2D fix, 10=3D fix, 11=DGPS |
+| 2 | Time Valid | 1=Time is valid from GPS |
+| 3 | Date Valid | 1=Date is valid from GPS |
+| 4 | Leap Second Warning | 1=Leap second pending this month |
+| 5-7 | Reserved | 0 |
+
+**Notes**:
+- Only transmitted when GPS has valid fix (stops when lock lost)
+- Time Authority should only discipline RTC when Time Valid=1
+- Satellite count helps diagnose GPS signal quality
+- Time Authority ignores updates if delta > 10 seconds (sanity check)
+
+---
+
+### 0x642 - Time Set Command
+**Source**: Any node (typically Display/Debug Console)
+**Transmission**: On-demand
+**Purpose**: Manually set system time when GPS unavailable
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-3 | UNIX Timestamp | Desired time (uint32_t, little-endian) |
+| 4 | Subsecond | Milliseconds ÷ 4 |
+| 5 | Authority Level | Source priority: 0x00=Manual, 0x01=Network, 0x02=GPS |
+| 6 | Set Flags | Control flags (see bitfield) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Set Flags Bitfield (Byte 6)**:
+| Bit | Flag | Description |
+|-----|------|-------------|
+| 0 | Force Set | 1=Override even if GPS locked, 0=Only if not GPS locked |
+| 1 | Reset Drift Stats | 1=Clear drift tracking |
+| 2-7 | Reserved | 0 |
+
+**Authority Level**:
+- 0x00: Manual set (user input, lowest priority)
+- 0x01: Network sync (from another vehicle/system)
+- 0x02: GPS sync (highest priority, normally via 0x641)
+- 0x03-0xFF: Reserved
+
+**Notes**:
+- Time Authority acknowledges with 0x643 status update
+- If GPS active and Force Set=0, command is ignored
+- Use case: Setting initial time before GPS lock, or when indoors
+
+---
+
+### 0x643 - Time Sync Status
+**Source**: Time Authority
+**Transmission**: Event-driven (on state change) + 1Hz periodic
+**Purpose**: Report time synchronization health and statistics
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Sync State | Current synchronization state (see codes below) |
+| 1 | Last Sync Source | 0x00=Never, 0x01=Manual, 0x02=GPS, 0x03=Network |
+| 2-5 | Seconds Since Last Sync | Time since last GPS/manual sync (uint32_t, little-endian) |
+| 6 | RTC Drift Estimate | Signed PPM × 10 (int8_t: -128 to +127 → -12.8 to +12.7 PPM) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Sync State Codes (Byte 0)**:
+| Value | State | Description |
+|-------|-------|-------------|
+| 0x00 | UNINITIALIZED | No time set yet |
+| 0x01 | GPS_LOCKED | Actively synced to GPS (high confidence) |
+| 0x02 | GPS_RECENT | GPS available <5 min ago, RTC free-running |
+| 0x03 | RTC_FREE_RUN | GPS not available >5 min, confidence degrading |
+| 0x04 | RTC_DRIFT_WARNING | Significant drift detected, resync needed |
+| 0x05 | RTC_FAULT | RTC hardware issue |
+| 0x06-0xFF | Reserved | - |
+
+**Notes**:
+- Helps diagnose time quality across network
+- Drift estimate useful for maintenance/diagnostics
+- Display can show "GPS Locked" vs "RTC Free-Run" indicator
+- Example drift: +5.0 PPM = +0.43 seconds/day drift
+
+---
+
+### 0x644 - Time Query Request (Optional)
+**Source**: Any node
+**Transmission**: On-demand
+**Purpose**: Request immediate time broadcast (for nodes waking from sleep)
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Requesting Node ID | Heartbeat CAN ID of requesting node (0x00-0xFF) |
+| 1-6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- Time Authority responds with immediate 0x640 broadcast
+- Useful for nodes that sleep between 1Hz broadcasts
+- Optional feature - nodes can just wait for next periodic broadcast
+
+---
+
+### 0x645 - GPS Position (Lat/Lon)
+**Source**: GPS Module
+**Transmission**: 1Hz when GPS lock acquired
+**Purpose**: Primary location data for navigation and logging
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-3 | Latitude | Signed int32_t in units of 1e-7 degrees (little-endian) |
+| 4-6 | Longitude | Signed int24_t in units of 1e-6 degrees (little-endian, 3 bytes) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Coordinate Encoding**:
+- **Latitude**: int32_t × 1e-7 degrees
+  - Range: ±180° (full globe)
+  - Resolution: ~11mm at equator
+  - Example: 37.7749000° → 377749000 (0x1681F2B8)
+
+- **Longitude**: int24_t × 1e-6 degrees (3 bytes to save space)
+  - Range: ±8.388607° (sufficient for regional use)
+  - Resolution: ~111mm at equator
+  - Example: -122.4194000° → -122419400 (0x8B5188)
+  - **Note**: If longitude exceeds ±8.388607°, use reference offset in 0x648
+
+**Notes**:
+- High-precision coordinates for mapping/logging
+- Latitude gets 4 bytes (int32) for higher precision
+- Longitude compressed to 3 bytes (int24) - sufficient for golf cart navigation
+- If longitude out of int24 range, offset stored in 0x648
+
+---
+
+### 0x646 - GPS Velocity & Course
+**Source**: GPS Module
+**Transmission**: 1Hz when GPS lock acquired
+**Purpose**: Speed, heading, and motion data
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Ground Speed | Speed in 0.01 m/s units (uint16_t, little-endian, 0-655.35 m/s) |
+| 2-3 | Course Over Ground | Heading in 0.01° units (uint16_t, little-endian, 0-359.99°) |
+| 4 | Vertical Speed | Signed vertical rate in 0.1 m/s units (int8_t, -12.8 to +12.7 m/s) |
+| 5 | Speed Accuracy | DOP-based speed accuracy in 0.1 m/s units (0-25.5 m/s) |
+| 6 | Course Accuracy | Heading accuracy in degrees (0-180°) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Unit Conversions**:
+- Ground Speed: value × 0.01 = m/s, × 0.036 = km/h, × 0.0224 = mph
+  - Example: 1000 (0x03E8) = 10.00 m/s = 36 km/h = 22.4 mph
+- Course: value × 0.01 = degrees (0° = North, 90° = East, 180° = South, 270° = West)
+  - Example: 12500 (0x30D4) = 125.00° (Southeast)
+- Vertical Speed: value × 0.1 = m/s (positive = climbing, negative = descending)
+
+**Notes**:
+- All values derived from GPS NMEA sentences (RMC, VTG, GGA)
+- Course valid only when moving (speed > 0.5 m/s)
+- Accuracy values help display/logger assess data quality
+
+---
+
+### 0x647 - GPS Altitude & Accuracy
+**Source**: GPS Module
+**Transmission**: 1Hz when GPS lock acquired
+**Purpose**: Elevation and dilution of precision metrics
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Altitude MSL | Altitude above mean sea level in meters + 500 (uint16_t, -500 to +65035m) |
+| 2 | Horizontal DOP | HDOP × 10 (0-25.5, typical 0.5-2.0) |
+| 3 | Vertical DOP | VDOP × 10 (0-25.5, typical 1.0-3.0) |
+| 4 | Position DOP | PDOP × 10 (0-25.5, typical 1.0-3.0) |
+| 5 | Horizontal Accuracy | Est. horizontal error in meters (0-255m) |
+| 6 | Vertical Accuracy | Est. vertical error in meters (0-255m) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Altitude Encoding**:
+- Offset by +500m to handle negative elevations
+- Actual altitude = (value - 500) meters
+- Example: Death Valley (-86m) → encode as 414 (0x019E)
+- Example: Mt. Everest (8849m) → encode as 9349 (0x2485)
+
+**DOP (Dilution of Precision)**:
+- Lower is better: <2.0 = excellent, 2-5 = good, 5-10 = moderate, >10 = poor
+- HDOP: Horizontal accuracy factor
+- VDOP: Vertical accuracy factor
+- PDOP: Combined 3D position accuracy
+
+**Notes**:
+- Altitude from GPS barometric sensors or geodetic calculations
+- Accuracy estimates help filter out poor-quality fixes
+- DOP values critical for determining fix quality
+
+---
+
+### 0x648 - GPS Satellite Status
+**Source**: GPS Module
+**Transmission**: 0.2Hz (every 5 seconds)
+**Purpose**: Satellite constellation health and longitude reference
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Satellites Used | Number of satellites used in fix (0-32) |
+| 1 | Satellites Visible | Number of satellites in view (0-64) |
+| 2 | GPS Constellation | Number of GPS satellites (0-32) |
+| 3 | GLONASS Constellation | Number of GLONASS satellites (0-24) |
+| 4 | BeiDou Constellation | Number of BeiDou satellites (0-35) |
+| 5 | Galileo Constellation | Number of Galileo satellites (0-24) |
+| 6 | Longitude Reference | Longitude offset in degrees (int8_t, -128° to +127°) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Longitude Reference (Byte 6)**:
+- Used to extend 0x645 longitude range beyond ±8.388607°
+- Full longitude calculation: `(0x645 longitude × 1e-6) + (0x648 reference × 1)`
+- Example: California -122.4194°:
+  - Reference = -122° (0x86)
+  - 0x645 stores -0.4194° → -419400 (0x9998E8)
+  - Reconstruction: -419400e-6 + (-122) = -122.4194°
+- For typical use within ±8° region, reference = 0
+
+**Notes**:
+- Multi-constellation support (GPS, GLONASS, BeiDou, Galileo)
+- More satellites = better accuracy and faster fix
+- Useful for diagnostics and antenna placement optimization
+
+---
+
+### 0x649 - GPS Trip Statistics
+**Source**: GPS Module
+**Transmission**: 0.1Hz (every 10 seconds)
+**Purpose**: Cumulative trip data and historical metrics
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-2 | Trip Distance | Distance traveled in meters (uint24_t, 0-16,777,215m = 16,777 km) |
+| 3 | Max Speed Recorded | Maximum speed in 0.5 m/s units (0-127.5 m/s = 459 km/h) |
+| 4 | Average Speed | Average moving speed in 0.5 m/s units (0-127.5 m/s) |
+| 5 | Trip Duration | Minutes since trip start (0-255 min = 4.25 hours, wraps) |
+| 6 | Motion Time | Minutes actually moving (speed > 0.5 m/s) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Trip Distance Encoding**:
+- uint24_t (3 bytes) covers up to 16,777 km
+- Wraps at 16,777,216 meters
+- Resolution: 1 meter
+- Example: 42,500m (42.5 km) → 0x00A5F4
+
+**Speed Statistics**:
+- Max Speed: Highest instantaneous speed recorded
+- Average Speed: Total distance ÷ motion time (excludes stopped time)
+- Resolution: 0.5 m/s = 1.8 km/h = 1.12 mph
+
+**Trip Management**:
+- Trip resets on vehicle power cycle or manual reset command
+- Duration wraps at 255 minutes (display should track overflows)
+- Motion time excludes periods with speed < 0.5 m/s
+
+**Notes**:
+- Useful for range estimation and driving behavior analysis
+- Can correlate with battery SOC data for efficiency calculations
+- Low transmission rate (0.1Hz) to minimize bus load
+
+---
+
+## Battery Monitor Messages (0x650-0x65F)
+
+**Source**: Battery Monitor Board (High-Current Coulomb Counter)
+**Purpose**: Authoritative pack current, SOC, and energy monitoring
+**Architecture**: Always-powered node, Time Authority (RTC + FRAM), high-current shunt (500A capable)
+
+### Device Characteristics
+- **Current Sensing**: ±500A shunt (420A peak operational)
+- **Resolution**: 0.1A (suitable for 500A range)
+- **Always-On**: Powered 24/7 from pack to track parasitic drain
+- **Time Authority**: RTC + coin cell backup for timestamped SOC history
+- **FRAM Storage**: Non-volatile SOC checkpoints with GPS coordinates
+- **Cross-Validation**: Monitors BMS full-charge flag and voltage alarms
+
+### Message Overview
+
+| CAN ID | Message | Rate | Purpose |
+|--------|---------|------|---------|
+| 0x650 | Pack Current & Power | 10Hz | **CRITICAL** - Real-time current/power monitoring |
+| 0x651 | SOC & Capacity | 1Hz | **AUTHORITATIVE SOC** + remaining capacity |
+| 0x652 | Energy Statistics | 1Hz | Energy in/out, efficiency tracking |
+| 0x653 | Current Limits & Warnings | 1Hz | Peak current, thermal limits |
+| 0x654 | Calibration Status | 0.1Hz | Shunt calibration, zero offset, drift |
+| 0x655 | SOC History Checkpoints | Event | Timestamped SOC + GPS position (FRAM backed) |
+| 0x656-0x65F | Reserved | - | Future expansion |
+
+---
+
+### 0x650 - Pack Current & Power (CRITICAL)
+**Transmission**: 10Hz (every 100ms)
+**Purpose**: Real-time current and power monitoring - highest priority data
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Pack Current | Signed current in 0.1A units (int16_t, little-endian, ±3276.7A) |
+| 2-3 | Instantaneous Power | Signed power in 10W units (int16_t, little-endian, ±327.67kW) |
+| 4-5 | Pack Voltage | Pack voltage in 0.1V units (uint16_t, little-endian, 0-6553.5V) |
+| 6 | Load Percentage | Current as % of 420A peak (0-100%, clamps at 100) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- **Pack Current**: Signed int16_t × 0.1A
+  - Positive = discharging (motors drawing power)
+  - Negative = charging (solar/charger supplying power)
+  - Example: -1500 (0xFA24) = -150.0A (charging at 150A)
+  - Example: +4200 (0x1068) = +420.0A (peak motor load)
+- **Instantaneous Power**: Current × Voltage, signed int16_t × 10W
+  - Example: 20kW motor load = 2000 (0x07D0)
+- **Pack Voltage**: Same as BMS voltage but measured at load (shows voltage sag)
+- **Load Percentage**: (abs(current) / 420A) × 100, useful for thermal management
+
+**Cross-Validation with BMS**:
+- Compare pack voltage (0x650 byte 4-5) with BMS voltage (0x620 byte 0-1)
+- Difference >1.0V under load indicates wiring resistance issue
+- Difference >2.0V triggers voltage sensor fault
+
+---
+
+### 0x651 - SOC & Capacity
+**Transmission**: 1Hz (every 1 second)
+**Purpose**: **AUTHORITATIVE** state of charge and remaining capacity
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | State of Charge | **AUTHORITATIVE SOC** 0-100% (uint8_t) |
+| 1-2 | Remaining Capacity | Capacity remaining in 0.1Ah units (uint16_t, little-endian, 0-6553.5Ah) |
+| 3-4 | Full Capacity | Total pack capacity in 0.1Ah units (uint16_t, little-endian) |
+| 5 | SOC Confidence | Confidence level 0-100% (based on time since full charge) |
+| 6 | Sync Flags | SOC sync status (see bitfield) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Sync Flags Bitfield (Byte 6)**:
+| Bit | Flag | Description |
+|-----|------|-------------|
+| 0 | BMS Full Charge Seen | 1=BMS reported full charge recently (<24hr) |
+| 1 | Coulomb Counter Synced | 1=SOC reset to 100% on full charge |
+| 2 | SOC Drifting | 1=SOC confidence degrading (>7 days since sync) |
+| 3 | Low SOC Warning | 1=SOC < 20% |
+| 4 | Critical SOC Warning | 1=SOC < 10% |
+| 5-7 | Reserved | 0 |
+
+**Notes**:
+- **Byte 0 (SOC)**: This is THE authoritative SOC for all vehicle systems
+  - Display shows this value
+  - Motor controllers use this for power limiting
+  - BMS SOC (0x620 byte 4) is informational only
+- **Remaining Capacity**: Updated by integrating current over time
+  - Example: 200.0Ah remaining = 2000 (0x07D0)
+- **Full Capacity**: Set during commissioning or updated after full charge cycles
+  - Example: 280Ah pack = 2800 (0x0AF0)
+- **SOC Confidence**: Degrades over time without full charge sync
+  - 100%: Synced within last 24 hours
+  - 80-99%: Synced within last week
+  - <80%: Needs full charge calibration
+
+**SOC Synchronization Logic**:
+1. Monitor BMS power status (0x623) for charging completion
+2. When BMS indicates full charge + current < 1A for 5 minutes:
+   - Set SOC = 100%
+   - Reset coulomb counter integrator
+   - Set "BMS Full Charge Seen" flag
+   - Reset SOC confidence to 100%
+3. SOC confidence degrades 1% per day without resync
+
+---
+
+### 0x652 - Energy Statistics
+**Transmission**: 1Hz (every 1 second)
+**Purpose**: Energy flow tracking and efficiency monitoring
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Energy Discharged Today | Energy out in 0.01kWh units (uint16_t, 0-655.35kWh) |
+| 2-3 | Energy Charged Today | Energy in in 0.01kWh units (uint16_t, 0-655.35kWh) |
+| 4 | Round-Trip Efficiency | Charge efficiency % (0-100%, typical 85-95%) |
+| 5 | Peak Power Today | Peak power in 0.1kW units (0-25.5kW) |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Notes**:
+- **Energy Discharged**: Integral of (current × voltage × time) when current > 0
+  - Example: 15.50kWh discharged = 1550 (0x060E)
+- **Energy Charged**: Integral of (current × voltage × time) when current < 0
+  - Example: 18.00kWh charged = 1800 (0x0708)
+- **Round-Trip Efficiency**: (Energy Discharged / Energy Charged) × 100%
+  - Useful for monitoring battery health degradation
+  - LiFePO4 typically 90-95% efficient
+- **Peak Power**: Maximum instantaneous power recorded today
+  - Example: 20.5kW peak = 205 (0xCD)
+- Resets at midnight (from RTC time authority)
+
+---
+
+### 0x653 - Current Limits & Warnings
+**Transmission**: 1Hz (every 1 second)
+**Purpose**: Thermal management and current limit enforcement
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Peak Current Recorded | Peak current magnitude in 0.1A units (uint16_t, 0-6553.5A) |
+| 2 | Current Limit Active | Current limit in A (0-255A, 0=no limit, multiply by 2 for actual) |
+| 3 | Shunt Temperature | Shunt temperature + 40°C (0-215°C range, 0xFF=no sensor) |
+| 4 | Thermal Derating | Percentage derating 0-100% (0=no derating, 100=full cutoff) |
+| 5 | Warning Flags | Current warning bitfield (see below) |
+| 6 | Reserved | 0x00 |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Warning Flags Bitfield (Byte 5)**:
+| Bit | Warning | Description |
+|-----|---------|-------------|
+| 0 | Overcurrent Warning | Current > 450A (>107% of 420A peak) |
+| 1 | Sustained Overcurrent | Current > 400A for >10 seconds |
+| 2 | Shunt Overtemp Warning | Shunt temp > 70°C |
+| 3 | Shunt Overtemp Critical | Shunt temp > 85°C |
+| 4 | Thermal Derating Active | Current limit reduced due to temperature |
+| 5 | Short Circuit Detected | Current > 500A instantaneous |
+| 6-7 | Reserved | 0 |
+
+**Notes**:
+- **Peak Current Recorded**: Daily peak (resets at midnight)
+  - Example: 435.0A peak = 4350 (0x10FE)
+- **Current Limit Active**: Actual limit = value × 2 (allows 0-510A range)
+  - Example: Limited to 300A → byte value = 150 (0x96)
+  - 0 = no active limit
+- **Shunt Temperature**: Optional if temp sensor on shunt
+  - Critical for high-current applications
+  - 0xFF if no sensor installed
+- **Thermal Derating**: Linear derating curve
+  - 60-70°C: 0% derating
+  - 70-85°C: 0-100% linear derating
+  - >85°C: 100% derating (motor cutoff)
+
+---
+
+### 0x654 - Calibration Status
+**Transmission**: 0.1Hz (every 10 seconds)
+**Purpose**: Shunt calibration health and diagnostics
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Shunt Zero Offset | Zero-current ADC offset in raw counts (int16_t, little-endian) |
+| 2-3 | Calibration Gain | Shunt gain calibration factor × 1000 (uint16_t, typical ~1000) |
+| 4 | Calibration Age | Days since last calibration (0-255 days, wraps) |
+| 5 | ADC Noise Level | RMS noise in LSB counts (0-255, typical <5) |
+| 6 | Calibration Flags | Status flags (see bitfield) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Calibration Flags Bitfield (Byte 6)**:
+| Bit | Flag | Description |
+|-----|------|-------------|
+| 0 | Factory Calibrated | 1=Factory calibration loaded |
+| 1 | Field Calibrated | 1=User performed field calibration |
+| 2 | Auto-Zero Enabled | 1=Automatic zero offset correction |
+| 3 | Calibration Expired | 1=Calibration >365 days old, recalibration recommended |
+| 4 | Shunt Drift Detected | 1=Significant drift from calibration |
+| 5 | ADC Saturated | 1=ADC clipping occurred (overcurrent) |
+| 6-7 | Reserved | 0 |
+
+**Notes**:
+- **Shunt Zero Offset**: ADC reading when current = 0A
+  - Used for automatic zero correction
+  - Should be stable within ±10 counts
+- **Calibration Gain**: Shunt sensitivity calibration
+  - Example: 1.005 gain = 1005 (0x03ED)
+  - Typical range: 0.95-1.05 (950-1050)
+- **Calibration Age**: Tracks time since last calibration
+  - Recommend annual recalibration
+- **ADC Noise Level**: Diagnostic for electrical noise issues
+  - <5 LSB: Excellent
+  - 5-10 LSB: Acceptable
+  - >10 LSB: Check wiring/shielding
+
+---
+
+### 0x655 - SOC History Checkpoints (Event-Driven)
+**Transmission**: Event-driven (on significant state changes) + periodic backup
+**Purpose**: Non-volatile SOC history with timestamps and GPS coordinates
+
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | SOC Snapshot | SOC at checkpoint time (0-100%) |
+| 1 | Event Trigger | Trigger reason (see table below) |
+| 2 | Sequence Counter | Increments with each checkpoint (0-255, wraps) |
+| 3-4 | Time Since Boot | Seconds since power-on (uint16_t, 0-65535s = 18.2 hours) |
+| 5 | GPS Fix Quality | GPS HDOP × 10 (0-25.5, 0xFF=no GPS) |
+| 6 | Temperature | Pack temperature + 40°C (from BMS or local sensor) |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Event Trigger Types (Byte 1)**:
+| Value | Event | Description |
+|-------|-------|-------------|
+| 0x01 | Power-On | Vehicle powered on |
+| 0x02 | Power-Off | Vehicle shutting down |
+| 0x03 | SOC Milestone | SOC crossed 10% boundary (90%, 80%, 70%...) |
+| 0x04 | Full Charge | BMS indicated full charge, SOC reset to 100% |
+| 0x05 | Low SOC Warning | SOC < 20% |
+| 0x06 | Critical SOC | SOC < 10% |
+| 0x07 | High Current Event | Current > 400A sustained |
+| 0x08 | Periodic Checkpoint | Auto-checkpoint every hour while vehicle active |
+| 0x09-0xFF | Reserved | Future event types |
+
+**Notes**:
+- **This message triggers FRAM write** on coulomb counter board
+- **Associated data written to FRAM**:
+  - Full UNIX timestamp (from RTC Time Authority 0x640)
+  - GPS coordinates (from 0x645 if available)
+  - Pack voltage, current, power at checkpoint time
+  - Total energy discharged/charged counters
+  - SOC confidence level
+- **FRAM Storage**: Circular buffer of last 256 checkpoints
+  - ~2KB FRAM required (8 bytes per checkpoint)
+  - Survives power cycles indefinitely
+- **Logging Use Case**: Extract FRAM data via diagnostic tool
+  - Reconstruct SOC history vs GPS path
+  - Analyze energy consumption patterns
+  - Identify efficiency degradation over time
+
+---
+
+## Configuration Messages (0x700-0x70F)
+
+These messages allow runtime configuration of device parameters without recompilation. Configuration is stored in non-volatile flash memory and persists across power cycles.
+
+### 0x700 - Configuration Read Request
+
+**Purpose**: Request current configuration parameter(s) from a device
+
+**Format**:
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Target Device ID | Device to query (0x00 = broadcast to all) |
+| 1 | Config Parameter ID | Which parameter to read (see table below) |
+| 2-7 | Reserved | Must be 0x00 |
+
+**Parameter IDs**:
+| ID | Parameter | Units | Description |
+|----|-----------|-------|-------------|
+| 0x00 | All Parameters | - | Request all config values (device sends multiple responses) |
+| 0x01 | Wheel Diameter | 0.01 inches | Drive wheel diameter for speed calculation |
+| 0x02 | Motor Pole Pairs | count | Number of motor pole pairs (typically 4-16) |
+| 0x03 | CAN Baud Rate | kbps | CAN bus speed (250, 500, 1000) |
+| 0x04 | Device Address | - | This device's CAN address/ID |
+| 0x05 | Heartbeat Interval | ms | Heartbeat transmission period (0 = disabled) |
+| 0x10 | Calibration Offset | varies | Device-specific calibration offset |
+| 0x11 | Calibration Scale | 0.001x | Device-specific calibration scale factor |
+| 0xFF | Factory Reset | - | Request factory default restoration |
+
+### 0x701 - Configuration Read Response
+
+**Purpose**: Response to configuration read request
+
+**Format**:
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Source Device ID | Device responding |
+| 1 | Config Parameter ID | Which parameter this response contains |
+| 2-5 | Parameter Value | Value (uint32_t, little-endian) |
+| 6 | Value Valid | 0x01 = valid, 0x00 = invalid/not set |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Examples**:
+- Wheel Diameter = 20.00 inches → Value = 2000 (0xD0 0x07 0x00 0x00)
+- Motor Pole Pairs = 16 → Value = 16 (0x10 0x00 0x00 0x00)
+
+### 0x702 - Configuration Write Request
+
+**Purpose**: Write a new configuration parameter value
+
+**Format**:
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Target Device ID | Device to configure (0x00 = broadcast) |
+| 1 | Config Parameter ID | Which parameter to write |
+| 2-5 | New Value | Value to write (uint32_t, little-endian) |
+| 6 | Write Flags | Bit 0: Save to flash, Bit 1: Apply immediately |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Write Flags**:
+- Bit 0 (0x01): Save to flash (persist across power cycles)
+- Bit 1 (0x02): Apply immediately (update running config)
+- Typical value: 0x03 (save and apply)
+
+**Security**: Only certain authorized devices should be allowed to write configuration. Implementation should include authentication or physical button confirmation.
+
+### 0x703 - Configuration Write Response
+
+**Purpose**: Confirmation of configuration write operation
+
+**Format**:
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0 | Source Device ID | Device that processed the write |
+| 1 | Config Parameter ID | Which parameter was written |
+| 2-5 | Written Value | Value that was actually written (echo) |
+| 6 | Status | 0x00 = success, error codes below |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Status Codes**:
+| Code | Meaning |
+|------|---------|
+| 0x00 | Success - parameter written |
+| 0x01 | Invalid parameter ID |
+| 0x02 | Value out of range |
+| 0x03 | Flash write failed |
+| 0x04 | Parameter read-only |
+| 0x05 | Authentication required |
+| 0x06 | Device busy/not ready |
+
+### 0x704 - Vehicle Speed Message
+
+**Purpose**: Calculated ground speed from wheel rotation sensors
+
+**Transmission**: 10 Hz when moving, 1 Hz when stopped
+
+**Format**:
+| Byte | Field | Description |
+|------|-------|-------------|
+| 0-1 | Ground Speed | Speed in 0.01 m/s units (uint16_t, little-endian, 0-655.35 m/s) |
+| 2-3 | Motor 1 RPM | Left motor RPM (uint16_t, little-endian) |
+| 4-5 | Motor 2 RPM | Right motor RPM (uint16_t, little-endian) |
+| 6 | Speed Valid | 0x01 = valid, 0x00 = sensors not ready |
+| 7 | CRC8 | Checksum of bytes 0-6 |
+
+**Calculations**:
+- Ground Speed (m/s) = Motor RPM × Wheel Circumference / 60
+- Wheel Circumference (m) = π × Wheel Diameter (m)
+- Average speed used from both motors if available
+
+**Notes**:
+- Ground speed calculation requires valid wheel diameter configuration
+- Speed marked invalid if wheel diameter not configured or RPM sensors not reading
+- Transmission rate increases when vehicle is moving for better responsiveness
+
+### Configuration Storage
+
+**Flash Memory Layout**:
+Configuration parameters are stored in the last page of STM32 flash (typically page 63 for STM32F103C8). Each parameter uses 8 bytes:
+- Bytes 0-3: Parameter value (uint32_t)
+- Byte 4: Parameter ID
+- Byte 5: Valid flag (0xA5 = valid, other = invalid)
+- Bytes 6-7: CRC16 of bytes 0-5
+
+**Default Values** (used when flash is empty or corrupted):
+| Parameter | Default Value | Notes |
+|-----------|---------------|-------|
+| Wheel Diameter | 20.00 inches (2000) | Common 20" wheel |
+| Motor Pole Pairs | 4 pairs | Typical 8-pole motor |
+| CAN Baud Rate | 500 kbps | Standard automotive |
+| Heartbeat Interval | 1000 ms | 1 Hz heartbeat |
+
+**Factory Reset**: Writing 0xFFFFFFFF to Parameter ID 0xFF triggers factory reset, restoring all defaults and clearing saved configuration.
+
+---
+
+## Device Responsibility Matrix
+
+This matrix clarifies which device is authoritative for each type of data:
+
+| Data Type | BMS (0x620-0x629) | Battery Monitor (0x650-0x655) | Authority |
+|-----------|-------------------|--------------------------------|-----------|
+| **Pack Voltage** | Yes (no-load) | Yes (under-load) | Both valid (cross-validate) |
+| **Pack Current** | ❌ No (bypassed) | ✅ Yes (all loads) | **Battery Monitor** |
+| **SOC** | Voltage-based (inaccurate) | ✅ Coulomb counting | **Battery Monitor (0x651)** |
+| **Cell Voltages** | ✅ Yes (individual cells) | ❌ No | **BMS** |
+| **Cell Balance** | ✅ Yes | ❌ No | **BMS** |
+| **Temperature** | ✅ Yes (cells) | Optional (shunt) | **BMS** (cells), Monitor (shunt) |
+| **Alarms** | ✅ Yes (cell/temp/voltage) | Yes (current/thermal) | Both (different domains) |
+| **Full Charge Flag** | ✅ Yes | Monitors BMS flag | **BMS (0x623)** |
+| **Energy Tracking** | ❌ No | ✅ Yes (kWh in/out) | **Battery Monitor** |
+| **Time Authority** | ❌ No | ✅ Yes (RTC + FRAM) | **Battery Monitor (0x640-0x643)** |
+
+**Key Integration Points**:
+1. **SOC Synchronization**: Battery Monitor listens to BMS full-charge flag (0x623 byte 0 bits 5-6) to reset SOC to 100%
+2. **Voltage Cross-Validation**: Compare Battery Monitor voltage (0x650) vs BMS voltage (0x620) to detect sensor faults
+3. **Temperature Monitoring**: BMS monitors cell temperatures, Battery Monitor optionally monitors shunt temperature
+4. **Alarm Coordination**: BMS triggers cell-level alarms, Battery Monitor triggers pack-level current/power alarms
+
+---
+
 ## Reserved Message IDs
 
 ### Currently Allocated
 - **0x500-0x50F**: Switch states and vehicle control (1 message active)
-- **0x600-0x60F**: System heartbeats (6 messages active: 0x600-0x605)
+- **0x600-0x60F**: System heartbeats (8 messages active: 0x600-0x607)
 - **0x610-0x61F**: Motor controller data (4 messages active: 0x610-0x613)
 - **0x620-0x62F**: BMS data (10 messages active: 0x620-0x629)
 - **0x630-0x63F**: Solar charger data (8 messages active: 0x630-0x637)
+- **0x640-0x64F**: GPS/Time sync data (10 messages active: 0x640-0x649)
+- **0x650-0x65F**: Battery monitor data (6 messages active: 0x650-0x655)
 
 ### Reserved for Future Use
 - **0x501-0x504**: Additional switch/vehicle control data
 - **0x505-0x50F**: Configuration/calibration commands
-- **0x606-0x60F**: Future device heartbeats
+- **0x608-0x60F**: Future device heartbeats
 - **0x614-0x61F**: Additional motor controllers
 - **0x638-0x63F**: Solar charger expansion
-- **0x640-0x6FF**: Future device types
+- **0x64A-0x64F**: GPS/Time expansion
+- **0x656-0x65F**: Battery monitor expansion
+- **0x660-0x6FF**: Future device types
 - **0x700-0x7EF**: Diagnostic and test modes
 - **0x7F0-0x7FF**: Network management and broadcast queries
 
@@ -902,9 +1686,16 @@ Full cell array requires 24 messages (6 cycles through all 4 banks).
   - 0x603: Display/dashboard offline
   - 0x604: BMS offline
   - 0x605: Solar controller offline
+  - 0x606: GPS module offline
+  - 0x607: Battery monitor offline (CRITICAL - no SOC data)
 - **Motor data (0x610-0x613)**: If no message for >1s, assume motor data link failure
 - **BMS critical data (0x620)**: If no message for >200ms, assume BMS communication failure
 - **Solar critical data (0x630)**: If no message for >200ms, assume solar communication failure
+- **GPS time (0x641)**: If no message for >2s while GPS_AVAILABLE=1, assume GPS lost fix
+- **GPS position (0x645-0x647)**: If no message for >2s, stop using location data
+- **Network time (0x640)**: If no time broadcast for >2s, enter TIME_INVALID state
+- **Battery monitor current (0x650)**: If no message for >200ms, assume sensor failure (CRITICAL)
+- **Battery monitor SOC (0x651)**: If no message for >2s, use last known SOC with warning
 
 ### CRC Failures
 - Increment error counter in next heartbeat message
@@ -915,6 +1706,224 @@ Full cell array requires 24 messages (6 cycles through all 4 banks).
 - Verify data ranges (e.g., voltage, temperature, SOC)
 - Use previous known-good values if corruption detected
 - Set appropriate error code in heartbeat
+
+### Invalid GPS Data
+- Verify latitude range: -900000000 to +900000000 (±90.0°)
+- Verify longitude range: -1800000000 to +1800000000 (±180.0°)
+- Verify altitude range: 0 to 65535 (after +500 offset: -500m to +65035m)
+- Verify DOP values: 0 to 255 (scaled by 10: 0.0 to 25.5)
+- If invalid, discard message and increment error counter
+- Set error code 0xAB (LOCATION_INVALID) in heartbeat
+
+---
+
+## Time Synchronization Architecture
+
+### Recommended Time Authority: Battery Monitor Node
+
+**Why Battery Monitor should be Time Authority:**
+
+1. **Always powered** - stays awake to monitor coulomb counter
+2. **Already has FRAM** - perfect for time-stamped SOC checkpoints
+3. **Critical node** - if battery monitor is down, system is already compromised
+4. **Low complexity** - no additional always-on node needed
+
+### RTC Hardware Options
+
+**Option 1: STM32 Internal RTC + External Crystal**
+- 32.768 kHz crystal on LSE pins
+- CR2032 coin cell on VBAT pin
+- Drift: ±20 PPM (~1.7 sec/day) at 25°C
+- Cost: ~$1
+
+**Option 2: External I²C RTC (Recommended)**
+- **RV-3028-C7** or **DS3231** I²C RTC chip
+- Integrated TCXO (temperature compensated)
+- Drift: ±2 PPM (~0.17 sec/day) at 25°C
+- Built-in backup battery management
+- Cost: ~$3-5
+
+**Backup Power Strategy**:
+- RTC powered by 12V→3.3V LDO when system is on
+- CR2032 coin cell backup when system is off
+- RTC runs continuously whenever battery pack connected
+- Can run for **years** on coin cell during storage
+
+### GPS Module Recommendations
+
+**Suggested GPS Modules:**
+
+1. **u-blox NEO-6M / NEO-7M** (Budget)
+   - UART output (9600 baud NMEA)
+   - Cold start: 26s, Hot start: 1s
+   - Accuracy: 2.5m CEP
+   - Cost: ~$10-15
+
+2. **u-blox NEO-M8N / NEO-M9N** (Recommended)
+   - Multi-GNSS (GPS + GLONASS + Galileo + BeiDou)
+   - Cold start: 24s, Hot start: <1s
+   - Accuracy: 2.0m CEP (M9N: 1.5m)
+   - UART + I²C interfaces
+   - Cost: ~$25-40
+
+3. **Quectel L76-L / L80-R** (Compact)
+   - GPS + GLONASS
+   - Cold start: 30s, Hot start: 1s
+   - Accuracy: 2.5m CEP
+   - Very low power
+   - Cost: ~$8-12
+
+**GPS Module Interface**:
+- UART connection to wiring harness controller
+- Parse NMEA sentences: GGA (position), RMC (time/speed), VTG (course), GSA (DOP)
+- Bridge GPS data to CAN messages 0x641, 0x645-0x649
+
+### Time Synchronization Flow
+
+#### Scenario 1: Startup - No GPS
+
+```
+1. Battery Monitor boots → initializes RTC from backup domain
+2. RTC has valid time (previously set) → broadcast 0x640:
+   - GPS_SYNCED=0, TIME_VALID=1, GPS_AVAILABLE=0
+3. All nodes use RTC time for timestamping
+4. 0x643 status: SYNC_STATE=RTC_FREE_RUN, Last Sync=2 days ago
+```
+
+#### Scenario 2: Startup - With GPS
+
+```
+1. Battery Monitor boots → RTC has approximate time
+2. GPS Module boots → acquiring fix (sends 0x606 heartbeat, no 0x641 yet)
+3. Battery Monitor broadcasts 0x640: GPS_SYNCED=0, GPS_AVAILABLE=1
+4. GPS acquires fix → begins broadcasting 0x641 @ 1Hz
+5. Battery Monitor receives 0x641:
+   - Compares GPS time vs RTC time
+   - Delta = 127ms → disciplines RTC (smooth adjustment)
+6. Battery Monitor now broadcasts 0x640: GPS_SYNCED=1, TIME_VALID=1
+7. 0x643 status: SYNC_STATE=GPS_LOCKED
+```
+
+#### Scenario 3: GPS Lock Lost (Tunnel/Garage)
+
+```
+1. GPS loses fix → stops sending 0x641 (timeout after 2 seconds)
+2. Battery Monitor detects GPS timeout
+3. Battery Monitor updates 0x640:
+   - GPS_SYNCED=0, GPS_AVAILABLE=1 (module still responding to heartbeat)
+4. RTC continues free-running
+5. 0x643 status transitions:
+   - GPS_LOCKED → GPS_RECENT (< 5 min) → RTC_FREE_RUN (> 5 min)
+```
+
+#### Scenario 4: GPS Lock Regained
+
+```
+1. GPS reacquires fix → resumes 0x641 @ 1Hz
+2. Battery Monitor receives 0x641 after 10 min RTC free-run
+3. Compare times:
+   - Delta = 230ms (within expected drift) → smooth adjustment
+4. Battery Monitor updates 0x640: GPS_SYNCED=1
+5. 0x643 status: SYNC_STATE=GPS_LOCKED, Last Sync=0 seconds ago
+```
+
+#### Scenario 5: Manual Time Set
+
+```
+1. Display node sends 0x642:
+   - Time = 2025-10-29T15:30:00Z
+   - Authority Level = 0x00 (Manual)
+   - Force Set = 0 (only if not GPS locked)
+2. Battery Monitor checks: GPS not locked → accept command
+3. Battery Monitor sets RTC to provided time
+4. Battery Monitor broadcasts 0x643: Last Sync Source=0x01 (Manual)
+5. Battery Monitor broadcasts 0x640: TIME_VALID=1, GPS_SYNCED=0
+```
+
+### Drift Management
+
+#### Acceptable Drift Thresholds
+
+| Condition | Max Acceptable Drift | Action |
+|-----------|---------------------|--------|
+| GPS locked | ±10ms | Immediate sync |
+| GPS recent (<5 min) | ±100ms | Good, continue RTC |
+| GPS recent (<1 hour) | ±1s | Acceptable for logging |
+| GPS recent (<24 hours) | ±10s | Resync recommended |
+| GPS recent (>24 hours) | >±10s | Set DRIFT_WARNING flag |
+
+#### Drift Calculation (Battery Monitor)
+
+```cpp
+// When GPS time received
+int32_t delta_ms = (gps_time_ms - rtc_time_ms);
+uint32_t elapsed_sec = (current_time - last_sync_time);
+
+// Calculate drift in PPM
+float drift_ppm = ((float)delta_ms / (elapsed_sec * 1000.0)) * 1e6;
+
+// Store for reporting in 0x643 (scaled by 10 to fit in int8_t)
+int8_t drift_report = (int8_t)(drift_ppm * 10);
+// Example: +5.0 PPM → drift_report = 50
+```
+
+### GPS Data Integration Examples
+
+#### Example 1: Logging SOC with Location
+
+```cpp
+// Battery Monitor receives 0x640 time + 0x645 position
+void log_soc_checkpoint() {
+    uint32_t unix_time = can_get_network_time();
+    int32_t latitude = can_get_gps_latitude();   // 1e-7 degrees
+    int32_t longitude = can_get_gps_longitude(); // 1e-6 degrees + reference
+
+    fram_write_checkpoint({
+        .timestamp_ms = unix_time * 1000,
+        .latitude = latitude,
+        .longitude = longitude,
+        .soc_percent = current_soc,
+        .pack_voltage = pack_voltage,
+        .pack_current = pack_current
+    });
+}
+```
+
+#### Example 2: Range Estimation
+
+```cpp
+// Display node correlates GPS trip distance with SOC consumption
+void calculate_range_estimate() {
+    uint32_t trip_distance_m = can_get_gps_trip_distance();  // 0x649
+    uint8_t soc_start = fram_read_trip_start_soc();
+    uint8_t soc_current = can_get_bms_soc();  // 0x620
+
+    uint8_t soc_consumed = soc_start - soc_current;
+    if (soc_consumed > 5) {  // Only estimate after 5% consumed
+        float efficiency = (float)trip_distance_m / soc_consumed;  // meters/SOC%
+        uint16_t estimated_range_m = efficiency * soc_current;
+
+        display_range_km(estimated_range_m / 1000.0);
+    }
+}
+```
+
+#### Example 3: Geo-Fencing Alert
+
+```cpp
+// Wiring harness controller monitors location boundaries
+void check_geofence() {
+    int32_t lat = can_get_gps_latitude();   // 1e-7 degrees
+    int32_t lon = can_get_gps_longitude();  // 1e-6 degrees
+
+    // Example: Check if vehicle left property bounds
+    if (lat > property_north || lat < property_south ||
+        lon > property_east || lon < property_west) {
+        trigger_alarm(GEOFENCE_VIOLATION);
+        can_send_error(0xAB);  // LOCATION_INVALID
+    }
+}
+```
 
 ---
 
@@ -929,7 +1938,13 @@ For CAN arbitration (lower ID = higher priority):
 5. **0x621-0x629** - BMS Details (battery health)
 6. **0x630** - Solar Power Status (critical charging monitoring)
 7. **0x631-0x637** - Solar Details (charging health)
-8. **0x7F0-0x7FF** - Diagnostic queries (lowest priority)
+8. **0x640** - Network Time Broadcast (canonical time source)
+9. **0x641-0x645** - GPS Time & Position (navigation critical data)
+10. **0x646-0x649** - GPS Details (navigation health)
+11. **0x650** - Battery Monitor Current & Power (CRITICAL - authoritative current/power)
+12. **0x651** - Battery Monitor SOC (CRITICAL - authoritative state of charge)
+13. **0x652-0x655** - Battery Monitor Details (energy statistics, calibration)
+14. **0x7F0-0x7FF** - Diagnostic queries (lowest priority)
 
 ---
 
@@ -980,7 +1995,7 @@ For CAN arbitration (lower ID = higher priority):
 ```bash
 # Expected message rates on CAN bus:
 # 0x500: 1-10 Hz (depending on switch activity)
-# 0x600-0x605: 1 Hz (heartbeats)
+# 0x600-0x606: 1 Hz (heartbeats)
 # 0x610-0x613: 10 Hz (motor basic), 1 Hz (motor status)
 # 0x620: 10 Hz (BMS pack status - CRITICAL)
 # 0x621-0x625: 1 Hz (BMS details and alarms)
@@ -989,6 +2004,16 @@ For CAN arbitration (lower ID = higher priority):
 # 0x631: 5 Hz (solar charging status)
 # 0x632-0x635: 1 Hz (solar details and alarms)
 # 0x636-0x637: 0.1 Hz (solar historical data)
+# 0x640: 1 Hz (network time broadcast - CANONICAL)
+# 0x641: 1 Hz when GPS locked (GPS time update)
+# 0x642-0x644: On-demand (time set/query)
+# 0x645-0x647: 1 Hz when GPS locked (GPS position/velocity/altitude)
+# 0x648: 0.2 Hz (GPS satellite status)
+# 0x649: 0.1 Hz (GPS trip statistics)
+# 0x650: 10 Hz (battery monitor current/power - CRITICAL)
+# 0x651-0x653: 1 Hz (battery monitor SOC, energy, limits)
+# 0x654: 0.1 Hz (battery monitor calibration status)
+# 0x655: Event-driven (battery monitor SOC history checkpoints)
 ```
 
 ### CRC Validation
@@ -1019,18 +2044,206 @@ if (abs(bms_soc - solar_soc) > 10) {
 }
 ```
 
+### GPS/Time Synchronization Testing
+
+| # | Scenario | Expected Behavior |
+|---|----------|-------------------|
+| 1 | Cold boot, no GPS, manual time set | Accept manual time, TIME_VALID=1, GPS_SYNCED=0 |
+| 2 | Cold boot with GPS, wait for lock | Acquire GPS, sync RTC, GPS_SYNCED=1 |
+| 3 | GPS lock → tunnel → reacquire | Smooth transition, no time jumps, position updates stop/resume |
+| 4 | Manual time set while GPS locked | Reject (unless Force Set=1) |
+| 5 | Battery Monitor power cycle | RTC continues from backup battery |
+| 6 | Full system power down 24 hours | RTC maintains time within ±2 sec |
+| 7 | GPS module failure | Continue with RTC, set GPS_AVAILABLE=0, stop position broadcasts |
+| 8 | Large time delta on GPS reacquire | Log TIME_JUMP_DETECTED, hard set RTC |
+| 9 | GPS position stability test | Stationary vehicle: lat/lon variance <2m over 5 minutes |
+| 10 | Speed accuracy validation | Compare GPS speed vs wheel speed sensors (if available) |
+| 11 | Coordinate encoding accuracy | Verify no precision loss in lat/lon encoding/decoding |
+| 12 | Drift tracking over 7 days | RTC drift should match datasheet specs (±2-20 PPM) |
+
+**Validation Criteria**:
+- Time never jumps backwards (monotonic)
+- SOC checkpoints always timestamped (if TIME_VALID=1)
+- Position data within accuracy bounds (HDOP < 5.0 for good fixes)
+- Graceful degradation: GPS → RTC → drift warning
+- CAN bus load within budget (~11,957 bps = 2.39% of 500kbps)
+
+### Battery Monitor / Coulomb Counter Testing
+
+| # | Scenario | Expected Behavior |
+|---|----------|-------------------|
+| 1 | Current measurement accuracy at 420A | Reading within ±1% of calibrated shunt |
+| 2 | Zero offset stability over 24 hours | Drift < ±0.5A with no load |
+| 3 | SOC integration over full discharge | 100% → 0% tracking within ±3% of nameplate capacity |
+| 4 | BMS full charge sync | Monitor detects BMS full-charge flag, resets SOC to 100% |
+| 5 | Voltage cross-validation with BMS | Under 200A load: voltage difference < 1.5V |
+| 6 | Power calculation accuracy | Power = current × voltage within ±2% |
+| 7 | Energy statistics reset at midnight | Daily counters reset correctly via RTC |
+| 8 | SOC confidence degradation | Confidence drops 1% per day without full charge |
+| 9 | FRAM checkpoint persistence | Power cycle, verify last SOC checkpoint restored |
+| 10 | Overcurrent warning at 450A | Warning flag set, thermal derating engaged |
+| 11 | Shunt temperature monitoring | Temp rises >70°C, derating begins |
+| 12 | Calibration drift detection | Simulated drift >5%, drift flag set |
+
+**Validation Criteria**:
+- **SOC accuracy**: Within ±5% after full charge/discharge cycle
+- **Current accuracy**: ±1% of reading or ±1A (whichever greater)
+- **Voltage accuracy**: ±0.5% of reading
+- **SOC sync**: Resets to 100% within 5 minutes of BMS full-charge signal
+- **FRAM reliability**: 100% checkpoint recovery after power cycle
+- **Cross-validation**: Battery Monitor voltage vs BMS voltage difference <2V under load
+- **CAN bus load**: Total system load < 3% of 500kbps (12,607 bps = 2.52%)
+
 ---
 
 ## Document Control
 
 **Created**: 2025-01-22
-**Modified**: 2025-10-28 (v1.4 - Consolidated protocol with BMS and Solar)
+**Modified**: 2025-10-29 (v1.6 - Battery Monitor / Coulomb Counter)
 **Author**: ril3y
 **Review**: Complete
 
 ---
 
 ## Changelog
+
+### v1.6 (2025-10-29) - BATTERY MONITOR / COULOMB COUNTER PROTOCOL
+
+**Battery Monitor System (0x650-0x655 + 0x607 heartbeat):**
+- **Added Battery Monitor heartbeat (0x607)**: 8th heartbeat device with calibration/SOC/FRAM status
+- **Added Pack Current & Power (0x650)**: 10Hz CRITICAL - Authoritative current/power measurement
+  - ±500A shunt capability (420A peak operational)
+  - Signed current: positive = discharging, negative = charging
+  - Instantaneous power calculation
+  - Pack voltage under load (shows voltage sag)
+  - Load percentage for thermal management
+- **Added SOC & Capacity (0x651)**: 1Hz - **AUTHORITATIVE SOC** for entire vehicle
+  - Coulomb counting integration (bypasses BMS for motor loads)
+  - Remaining capacity + full capacity tracking
+  - SOC confidence level (degrades without full charge sync)
+  - Sync flags: BMS full charge seen, coulomb counter synced, SOC drifting
+- **Added Energy Statistics (0x652)**: 1Hz - Energy flow tracking
+  - Daily energy discharged/charged (kWh)
+  - Round-trip efficiency monitoring (typical 90-95% for LiFePO4)
+  - Peak power tracking
+  - Midnight reset via RTC time authority
+- **Added Current Limits & Warnings (0x653)**: 1Hz - Thermal management
+  - Peak current recording
+  - Active current limiting for thermal derating
+  - Shunt temperature monitoring
+  - Overcurrent/overtemp warning flags
+- **Added Calibration Status (0x654)**: 0.1Hz - Shunt calibration health
+  - Zero offset tracking
+  - Gain calibration factor
+  - Calibration age (recommend annual recalibration)
+  - ADC noise level diagnostics
+- **Added SOC History Checkpoints (0x655)**: Event-driven - FRAM-backed history
+  - Timestamped SOC snapshots (via RTC Time Authority 0x640)
+  - GPS coordinates (via 0x645 when available)
+  - Event triggers: power on/off, SOC milestones, full charge, low SOC warnings
+  - Circular buffer of 256 checkpoints (~2KB FRAM)
+
+**Architecture & Integration:**
+- **Device Responsibility Matrix**: Clarifies BMS vs Battery Monitor authority
+  - BMS: Cell voltages, cell balance, cell temperature, full-charge flag
+  - Battery Monitor: Pack current, authoritative SOC, energy tracking, time authority
+- **SOC Synchronization Logic**: Battery Monitor listens to BMS full-charge flag (0x623) to reset SOC to 100%
+- **Voltage Cross-Validation**: Compare Battery Monitor voltage (0x650) vs BMS voltage (0x620) to detect sensor faults
+- **Always-On Architecture**: Battery Monitor powered 24/7 to track parasitic drain
+- **Time Authority**: Battery Monitor serves as RTC + FRAM time authority (from v1.5)
+
+**System Updates:**
+- **Updated Message Summary Table**: 46 total messages (added 6 Battery Monitor messages)
+- **Updated CAN bus load**: 12,607 bps (2.52% of 500kbps) - increased by 0.13%
+- **Updated heartbeat assignment**: 8 heartbeat devices (added Battery Monitor 0x607)
+- **Updated error handling**: Battery monitor offline = CRITICAL (no authoritative SOC)
+- **Updated message priorities**: Battery Monitor 0x650/0x651 = CRITICAL priority
+
+**Use Cases Enabled:**
+- Accurate SOC tracking with high-power motor loads bypassing BMS
+- Real-time pack current monitoring (±500A range)
+- Energy efficiency tracking (charge/discharge kWh, round-trip efficiency)
+- SOC history logging with timestamps + GPS coordinates
+- Thermal management via shunt temperature and current limiting
+- Cross-validation of BMS voltage vs Battery Monitor voltage under load
+- Persistent SOC checkpoints across power cycles (FRAM backed)
+
+**Hardware Recommendations:**
+- **Current Shunt**: 500A/75mV or similar (420A peak operational)
+- **ADC**: 16-bit minimum for 0.1A resolution over ±500A range
+- **RTC**: External I²C RTC (RV-3028-C7 or DS3231) for ±2 PPM drift
+- **FRAM**: 4KB or larger for SOC history (e.g., Fujitsu MB85RC256V)
+- **Shunt Temperature**: Optional NTC thermistor for thermal management
+- **Backup Power**: CR2032 coin cell for RTC during system off
+
+**Total messages defined**: 46 (was 39, added 7)
+**Total CAN load**: 12,607 bps = 2.52% of 500kbps bus (was 2.39%)
+
+### v1.5 (2025-10-29) - GPS/TIME SYNCHRONIZATION PROTOCOL
+
+**Time Synchronization System (0x640-0x644):**
+- **Added Network Time Broadcast (0x640)**: Canonical 1Hz time source for entire network
+  - UNIX timestamp with 4ms subsecond resolution
+  - Status flags: GPS_SYNCED, TIME_VALID, GPS_AVAILABLE, DRIFT_WARNING
+  - Battery Monitor recommended as Time Authority node
+- **Added GPS Time Update (0x641)**: Precise UTC time from GPS for RTC disciplining
+  - Transmitted only when GPS has valid fix
+  - Includes satellite count and fix quality flags
+- **Added Time Set Command (0x642)**: Manual time setting for GPS-denied environments
+  - Authority levels: Manual, Network, GPS
+  - Force set option for override scenarios
+- **Added Time Sync Status (0x643)**: Time synchronization health reporting
+  - Sync states: UNINITIALIZED, GPS_LOCKED, GPS_RECENT, RTC_FREE_RUN, etc.
+  - RTC drift estimation in PPM × 10
+  - Seconds since last sync tracking
+- **Added Time Query Request (0x644)**: On-demand time broadcast trigger
+
+**GPS Navigation System (0x645-0x649):**
+- **Added GPS Position (0x645)**: High-precision latitude/longitude
+  - Latitude: int32 × 1e-7 degrees (~11mm resolution)
+  - Longitude: int24 × 1e-6 degrees with reference offset
+- **Added GPS Velocity & Course (0x646)**: Speed, heading, and motion data
+  - Ground speed: 0.01 m/s resolution (0-655 m/s range)
+  - Course over ground: 0.01° resolution
+  - Vertical speed and accuracy metrics
+- **Added GPS Altitude & Accuracy (0x647)**: Elevation and DOP metrics
+  - Altitude: 1m resolution, -500m to +65km range
+  - HDOP, VDOP, PDOP for fix quality assessment
+  - Horizontal/vertical accuracy estimates
+- **Added GPS Satellite Status (0x648)**: Constellation health
+  - Multi-GNSS support (GPS, GLONASS, BeiDou, Galileo)
+  - Satellites used vs visible tracking
+  - Longitude reference for extended range
+- **Added GPS Trip Statistics (0x649)**: Cumulative trip data
+  - Trip distance (0-16,777 km)
+  - Max/average speed tracking
+  - Trip duration and motion time
+
+**System Updates:**
+- **Added GPS Module heartbeat (0x606)**: 7th heartbeat device
+- **Added error codes 0xA0-0xAF**: Time/GPS error category (12 codes defined)
+  - Time errors: TIME_NEVER_SET, RTC_DRIFT_WARNING, TIME_JUMP_DETECTED
+  - GPS errors: GPS_NO_FIX, GPS_ANTENNA_FAULT, GPS_POOR_SIGNAL, LOCATION_INVALID
+- **Updated Message Summary Table**: 39 total messages (added 10 GPS/time messages)
+- **Updated CAN bus load**: 11,957 bps (2.39% of 500kbps) - increased by 0.11%
+
+**Architecture Recommendations:**
+- Battery Monitor node as Time Authority (RTC + FRAM)
+- External I²C RTC (RV-3028-C7 or DS3231) for ±2 PPM drift
+- CR2032 coin cell backup for RTC continuity
+- u-blox NEO-M8N/M9N GPS module recommended
+- UART interface for GPS NMEA parsing
+
+**Use Cases Enabled:**
+- Timestamped SOC history with GPS lock status
+- Location-tagged battery checkpoints for efficiency analysis
+- Trip distance correlation with energy consumption
+- Geo-fencing and boundary monitoring
+- Real-time navigation data for dashboard display
+- Drift-tolerant timekeeping during GPS outages
+
+**Total messages defined**: 39 (was 29, added 10)
+**Total CAN load**: 11,957 bps = 2.39% of 500kbps bus (was 2.28%)
 
 ### v1.4 (2025-10-28) - CONSOLIDATED PROTOCOL
 - **CONSOLIDATED ALL PROTOCOL DOCUMENTATION** into single specification
