@@ -204,7 +204,10 @@ Error codes are 8-bit values organized by category with room for expansion:
 | 0x94 | SWITCH_BOUNCE_ERROR | Excessive switch bouncing |
 | 0x95 | ADC_FAULT | ADC conversion error |
 | 0x96 | SENSOR_CALIBRATION_ERROR | Sensor calibration invalid |
-| 0x97-0x9F | Reserved | Future sensor errors |
+| 0x97 | GEAR_SELECTOR_FAULT | Gear selector position cannot be determined |
+| 0x98 | GEAR_SELECTOR_INVALID | Gear selector reading out of valid range |
+| 0x99 | GEAR_BETWEEN_POSITIONS | Gear selector between detents (transition state) |
+| 0x9A-0x9F | Reserved | Future sensor errors |
 
 #### 0xA0-0xAF - Time Synchronization & GPS Errors
 | Code | Error | Description |
@@ -263,7 +266,7 @@ Error codes are 8-bit values organized by category with room for expansion:
 | 1 | Sequence Counter | Rolling counter (0-255, wraps) |
 | 2 | Debounce Status | Debounce flags (bitfield: 1=stable, 0=bouncing) |
 | 3 | State Change Counter | Increments on any switch change (wraps at 256) |
-| 4 | Reserved | 0x00 |
+| 4 | Gear Position | PRND selector position (0x00-0x04, see table below) |
 | 5 | Reserved | 0x00 |
 | 6 | Reserved | 0x00 |
 | 7 | CRC8 | Checksum of bytes 0-6 |
@@ -273,10 +276,27 @@ Error codes are 8-bit values organized by category with room for expansion:
 |-----|--------|--------------|
 | 0 | Brake | 1 = Pressed |
 | 1 | Eco Mode | 1 = Enabled |
-| 2 | Reverse | 1 = Selected |
+| 2 | Reverse (Legacy) | 1 = Selected (deprecated, use Byte 4 gear position) |
 | 3 | Foot Switch | 1 = Pressed |
-| 4 | Forward | 1 = Selected |
+| 4 | Forward (Legacy) | 1 = Selected (deprecated, use Byte 4 gear position) |
 | 5-7 | Reserved | 0 |
+
+#### Gear Position Encoding (Byte 4)
+| Value | Position | Description |
+|-------|----------|-------------|
+| 0x00 | Unknown/Fault | Selector position cannot be determined or sensor fault |
+| 0x01 | Park (P) | Parking lock engaged, no movement allowed |
+| 0x02 | Reverse (R) | Reverse direction selected |
+| 0x03 | Neutral (N) | No drive engagement, vehicle can roll |
+| 0x04 | Drive (D) | Forward drive mode |
+| 0x05-0xFF | Reserved | Future expansion (Sport, Low, etc.) |
+
+**Notes**:
+- **Gear Position (Byte 4)** is the authoritative source for transmission state
+- **Forward/Reverse switch bits (Byte 0, bits 2 and 4)** are maintained for backwards compatibility with older systems but should be considered deprecated
+- Motor controllers should primarily use Gear Position field for direction control
+- Park position may trigger parking brake engagement logic in vehicle controller
+- Neutral allows vehicle to roll - critical for towing or emergency situations
 
 ---
 
